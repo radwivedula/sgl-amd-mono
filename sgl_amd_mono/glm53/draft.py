@@ -115,7 +115,8 @@ SGLANG_READS = {
         "is_draft_extend_v2",
         "is_decode",
     ),
-    "srt/sampling/sampling_batch_info.py": ("is_all_greedy",),
+    # SamplingBatchInfo.facts.all_greedy (is_all_greedy before; _all_greedy reads either)
+    "srt/sampling/sampling_batch_info.py": ("facts", "all_greedy"),
     "srt/speculative/*.py": (
         "hidden_states",
         "dsa_topk_indices",
@@ -199,6 +200,15 @@ def _standard_reasons(model, hf_config) -> list[str]:
     if why is not None:
         reasons.append(f"the NextN experts: {why}")
     return reasons
+
+
+def _all_greedy(info) -> bool:
+    """Whether every row of a SamplingBatchInfo samples greedily: ``facts.all_greedy``
+    on SGLang main, ``is_all_greedy`` on SGLang before SamplingFacts."""
+    facts = getattr(info, "facts", None)
+    if facts is not None:
+        return bool(facts.all_greedy)
+    return bool(info.is_all_greedy)
 
 
 def _is_capturing() -> bool:
@@ -291,7 +301,7 @@ class _Draft:
             # a draft decode that samples its proposal (under rejection sampling, a
             # batch not all greedy) runs SGLang's path
             info = fb.sampling_info
-            if self.rejection_sampling and info is not None and not info.is_all_greedy:
+            if self.rejection_sampling and info is not None and not _all_greedy(info):
                 return None
             return "shared", target._width(n)
         return None
