@@ -673,7 +673,8 @@ def _interpreted_tables(W, S, with_seed):
     return differ, control, check.seed_mismatch(a, out, S)
 
 
-@pytest.mark.parametrize("W, S", [(2, 1), (4, 3), (4, 4), (8, 5)])
+# W = 6: the NextN draft extend at 5 MTP steps (6 draft tokens), not a power of 2
+@pytest.mark.parametrize("W, S", [(2, 1), (4, 3), (4, 4), (8, 5), (6, 5), (6, 6)])
 @pytest.mark.parametrize("with_seed", [False, True], ids=["positions", "seed"])
 def test_the_step_tables_equal_the_torch_ops(W, S, with_seed):
     differ, control, seed_bad = triton_interpreter.run(
