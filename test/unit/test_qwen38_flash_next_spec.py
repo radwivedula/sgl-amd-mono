@@ -323,6 +323,31 @@ def test_a_draft_step_on_shared_sparse_indices_is_refused(monkeypatch, hybrid):
     assert runner.launched == [("DECODE", 2)]
 
 
+@pytest.mark.parametrize("shared", [False, True], ids=["sharing off", "sharing on"])
+@pytest.mark.parametrize("hybrid", [False, True], ids=["qsa", "hybrid"])
+def test_the_draft_reads_the_selection_on_sglangs_qsa_backend(
+    monkeypatch, hybrid, shared
+):
+    # SGLang's own backend classes, built without a GPU; the hybrid wrapper keeps
+    # the QSA hooks on its full-attention side
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+        QwenSparseAttnBackend,
+    )
+    from sglang.srt.model_executor import forward_context
+
+    qsa = object.__new__(QwenSparseAttnBackend)
+    qsa._mtp_shared_sparse_indices = object() if shared else None
+    step_backend = qsa
+    if hybrid:
+        step_backend = object.__new__(HybridLinearAttnBackend)
+        step_backend.full_attn_backend = qsa
+    monkeypatch.setattr(forward_context, "get_attn_backend", lambda: step_backend)
+    assert SHARES_MTP_SPARSE_INDICES() is shared
+
+
 def test_the_draft_writes_the_buffer_its_input_does_not_overlap():
     a, b = torch.zeros(8, 4), torch.zeros(8, 4)
     assert _overlaps(a, a) and _overlaps(a, a[2:3]) and _overlaps(a[2:], a[:3])
