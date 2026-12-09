@@ -59,15 +59,48 @@ def test_flag_copies():
     assert P.flag_copy({"tuned": True}, 13, 32) == 13 % P.COPIES * 32
 
 
-@pytest.mark.parametrize("s", [6, 12, 13, 18, 24, 48])
+# a gfx950 CU's LDS; the persistent grid is one CTA a CU (``common.arch.GFX950_BLOCKS``)
+LDS_BYTES = 160 * 1024
+
+
+def moe_lds_bytes(s, rs):
+    """``moe.moe_smem``'s members (red, tab, pair, stage), 16-byte aligned."""
+    words = (
+        2 * moe.WAVES * 64 * 4,
+        rs.tab_words,
+        moe.ROWS * s,
+        sum(moe.stage_lds(s, rs)["words"].values()),
+    )
+    return sum(-(-4 * w // 16) * 16 for w in words)
+
+
+@pytest.mark.parametrize("s", range(1, L.MAX_TOKENS + 1))
+@pytest.mark.parametrize("tuned", [False, True])
+def test_moe_lds_fits_a_cu(s, tuned):
+    # one CTA a CU: the MoE stages' LDS (K2's largest member) fits the CU's
+    assert moe_lds_bytes(s, route_shape(MoeBuild(s, 2, tuned=tuned))) <= LDS_BYTES
+
+
+@pytest.mark.parametrize("s", [1, 4, 6, 7, 12, 13, 18, 24, 36, 48])
 def test_down_pipe_lds(s):
     rs = route_shape(MoeBuild(s, 2, tuned=True))
     lay = moe.stage_lds(s, rs)
     gen = moe.stage_lds(s, route_shape(MoeBuild(s, 2)))
-    # the tuned layout fits the generic stage words (the pipelined MID block takes the ug stage's)
-    assert lay["words"]["all"] <= gen["words"]["all"] + 32
+    if moe.down_lds(rs):
+        # every pick's MID row (``down_slots_lds``, at most DOWN_LDS_PICKS picks) outgrows
+        # the generic stage words at these widths, but not the widest build's, and fits a CU
+        widest = moe.stage_lds(L.MAX_TOKENS, route_shape(MoeBuild(L.MAX_TOKENS, 2)))
+        assert lay["words"]["all"] <= widest["words"]["all"]
+        assert moe_lds_bytes(s, rs) <= LDS_BYTES
+    else:
+        # the tuned layout fits the generic stage words (the pipelined MID block takes the ug stage's)
+        assert lay["words"]["all"] <= gen["words"]["all"] + 32
     if moe.down_pipe(rs):
-        assert s * rs.topk > moe.DOWN_PIPE_PICKS and lay["pipe_picks"] >= 1
+        # with ``down_lds`` (at or below DOWN_LDS_PICKS) the block holds every pick's row;
+        # else as many as fit
+        assert lay["pipe_picks"] >= 1
+        if moe.down_lds(rs):
+            assert lay["pipe_picks"] == s * rs.topk
         off = lay["offsets"]
         # the MID block past the contributions and shared rows, MIDS past it
         assert off["dmid"] >= off["sdl"] + 2 * s * moe.ROWS
@@ -82,7 +115,7 @@ def test_shared_offload_fits_the_grid():
 
 
 # --skewed in test_deepseek_v41_kernels.py (every row routed to the same TOPK experts)
-SKEWED_WIDTHS = (13, 18, 24, 36, 48)
+SKEWED_WIDTHS = (7, 11, 13, 18, 24, 36, 48)
 
 
 @pytest.mark.parametrize("s", SKEWED_WIDTHS)
@@ -226,3 +259,56 @@ def test_lds_scales_half_matches_lds_scales(monkeypatch, half):
     for lane in range(64):
         want = moe.lds_scales(0, half * 16 + lane % 16, lane, 0, blk, d.down_scale_cols)
         assert moe.lds_scales_half(0, half, lane, blk) == want
+
+
+# the window ``ug_leave_tasks`` gives at a request's verify widths, 18-48 rows
+UG_LEAVE_WINDOW = {18: 320, 24: 384, 30: 448, 36: 512, 42: 576, 48: 640}
+
+
+@pytest.mark.parametrize("s", range(1, L.MAX_TOKENS + 1))
+@pytest.mark.parametrize("tuned", [False, True])
+def test_ug_leave_gate(s, tuned):
+    """The two-task CTAs leave ug early only in tuned builds from 18 rows (several pick
+    tiles); the leaving window (DOWN_TASKS - BLOCKS queued tasks) lies within its distance
+    from the queue's end, and every task number stays below the leave bit."""
+    rs = route_shape(MoeBuild(tokens=s, tp=2, tuned=tuned))
+    on = moe.ug_leave(SimpleNamespace(tokens=s), rs)
+    assert on == (tuned and s >= 18)
+    if on:
+        assert s > moe.TILE
+        assert moe.DOWN_TASKS - moe.BLOCKS < moe.ug_leave_tasks(s)
+        # a queued value reaches ug_total + BLOCKS - 1 (the offset, one take past the end)
+        assert rs.max_tiles * rs.ug_parts + moe.BLOCKS <= moe.UG_LEAVE
+    if s in UG_LEAVE_WINDOW:
+        assert moe.ug_leave_tasks(s) == UG_LEAVE_WINDOW[s]
+
+
+def _down_paths(s):
+    return {
+        n: moe.down_path(route_shape(MoeBuild(tokens=s, tp=2, tuned=True)), n)
+        for n in (1, 2)
+    }
+
+
+@pytest.mark.parametrize("s", range(1, L.MAX_TOKENS + 1))
+def test_down_path_by_width(s):
+    """Which down stage a one- and a two-task CTA run at each tuned TP2 width: MID rows in
+    LDS at 1-6 rows, the one-task CTAs' register stream and the two-task CTAs' pipelined
+    rounds at 7-12, the pipelined rounds (two-task) and the plain rounds (one-task) past
+    12; a generic build and the draft route always run the plain rounds."""
+    want = (
+        {1: "lds", 2: "lds"}
+        if s <= 6
+        else {1: "stream", 2: "pipe"}
+        if s <= 12
+        else {1: "rounds", 2: "pipe"}
+    )
+    assert _down_paths(s) == want
+    # a generic build (the draft route is never tuned: test_tuned_builds)
+    assert {
+        moe.down_path(route_shape(MoeBuild(tokens=s, tp=2)), n) for n in (1, 2)
+    } == {"rounds"}
+    # the register stream and the LDS slots take one pick tile a slot (no j0 loop)
+    rs = route_shape(MoeBuild(tokens=s, tp=2, tuned=True))
+    if moe.down_stream(rs) or moe.down_lds(rs):
+        assert s <= moe.TILE

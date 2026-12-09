@@ -12,6 +12,7 @@ from flydsl.expr.typing import T
 from sgl_amd_mono.common.epoch import gstore
 from sgl_amd_mono.common.mx import clamp_fp8
 from sgl_amd_mono.common.ops import (
+    CM_NT,
     bf16_round,
     butterfly,
     fp8_pack4,
@@ -531,6 +532,10 @@ def front_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
         "swa_width": key.swa_width,
         "shuffled": key.shuffled,
         "tuned": key.tuned,
+        # a tuned build past one token tile of the step loads the GEMV weights cached (read
+        # again a tile); keyed on the step, not the rank: under token parallel (even widths
+        # from 12) a rank's wqkv may hold one tile and reads its weights once, cached too
+        "w_cm": 0 if key.tuned and len(token_tiles(s)) > 1 else CM_NT,
         # a tuned build's flag copies, this many pairs apart (``plan.flag_stride``)
         "xrdy_stride": flag_stride(WQKV_KPARTS * s),
         "qrdy_stride": flag_stride(s),

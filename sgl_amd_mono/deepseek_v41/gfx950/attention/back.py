@@ -19,6 +19,7 @@ from flydsl.expr.typing import T, as_ir_value
 from sgl_amd_mono.common.mx import clamp_fp8
 from sgl_amd_mono.common.ops import (
     CM_DEV,
+    CM_NT,
     bf16_round,
     bf_hi,
     bf_lo,
@@ -725,6 +726,9 @@ def back_context(key, lds, args: dict, scratch, tag, layout: dict) -> dict:
         "ratio": key.ratio,
         "shuffled": key.shuffled,
         "tuned": key.tuned,
+        # wo_a / wo_b past one token tile: every tile's CTAs read the same rows, so a tuned
+        # build keeps them cached (default policy, not NT)
+        "w_cm": 0 if key.tuned and len(token_tiles(s)) > 1 else CM_NT,
         # a tuned build's flag copies, this many pairs apart (``plan.flag_stride``)
         "crdy_stride": flag_stride(s * d.heads // 8),
         "ardy_stride": flag_stride(d.woa_tasks * cdiv(s, ROWS)),

@@ -30,9 +30,10 @@ CHECKS = Path(__file__).with_name("deepseek_v41")
 # token parallel (from 12), and a two-request verify step. The draft route keeps
 # its own 8 widths (DRAFT_WIDTHS). The nightly runs every width.
 QUICK_WIDTHS = "1,2,5,6,7,11,12,13,24,47,48"
-# --skewed (every row on the same six experts): widths where the down rounds are pipelined
-# and a skewed round outgrows the pipe's LDS block (test_deepseek_v41_tuned.py)
-SKEWED_WIDTHS = "13,18,24,36,48"
+# --skewed (every row on the same six experts): 6 rows runs the LDS slots (every pick's
+# MID row in the block); from 7 rows a skewed round outgrows the pipe's LDS block
+# (test_deepseek_v41_tuned.py)
+SKEWED_WIDTHS = "6,7,11,13,18,24,36,48"
 
 
 def _widths() -> tuple:
