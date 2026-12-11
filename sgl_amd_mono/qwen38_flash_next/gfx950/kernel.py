@@ -3239,7 +3239,8 @@ def build_qwen38_flash_next_kernel(key: MonoBuild):
             def radix_topk(item_keys, item_ok, topk, emit):
                 """Exact radix top-k of the CTA's items (orderable u32 keys, per-thread lists; 1 <= topk <= the valid
                 items, or none valid); emit(slot, j) for the selected items of this thread (slots: the items above the
-                threshold, then the items equal to it; ties in scan order: thread, then item). The radix runs on k - lo (lo: the smallest candidate key) with the
+                threshold, then the items equal to it; ties in scan order: thread, then item). The radix runs on k - lo
+                (lo: the smallest candidate key) with the
                 digits aligned to the top set bit of max - lo, so a range of 24 bits or less takes 3 passes or fewer.
                 Each pass has one barrier: one CTA-wide 256-bin histogram, triple-buffered (the next pass's buffer is
                 cleared before this pass's barrier), scanned by every wave, each carrying the prefix / remainder in
