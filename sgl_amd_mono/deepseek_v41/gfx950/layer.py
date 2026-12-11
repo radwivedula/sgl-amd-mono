@@ -45,7 +45,9 @@ from .attention.plan import (
     WINDOW,
     WQKV_TASKS,
     Dims,
+    back_copies,
     back_scratch,
+    front_copies,
     front_scratch,
     wqkv_split,
 )
@@ -126,6 +128,42 @@ class MonoBuild(msgspec.Struct, frozen=True):
             and moe.DSH_RANKS <= BLOCKS
         )
 
+    @property
+    def tuned_tp4(self) -> bool:
+        """A target layer at TP4 (gfx950): K1 and K2 take the TP4 flag copies and K1 the
+        head-weight helpers, bit-exact against the generic ones (placement and issue order
+        only). TP2, TP8, the DSpark draft route, the FFN launch and ``generic=True`` build
+        as before."""
+        return (
+            not self.generic
+            and not self.ffn
+            and self.tp == 4
+            and (self.experts, self.topk, self.swa_width) == (EXPERTS, TOPK, WINDOW)
+        )
+
+
+def iw_help_at(key: MonoBuild) -> bool:
+    """Whether a K1 build hands its head weights' K splits to the helper CTAs
+    (``index_query.run_iw_help``): a TP4 index source with the fused index query and one
+    token tile's head weights on two CTAs (at most 16 rows), not token parallel, with CTAs
+    BLOCKS - IW_HELPERS .. free of slices, norms, gates, head weights and qkv."""
+    if not (key.tuned_tp4 and key.iq and key.index and not key.kt and not key.tok_par):
+        return False
+    s = key.tokens
+    own_n = s
+    norm0 = 2 * WQKV_TASKS if wqkv_split(s, own_n) else SLICES
+    gate0 = norm0 + own_n
+    iw0 = (gate0 + own_n) % BLOCKS
+    iw = 2 * -(-own_n // 16)
+    qkv0 = iw0 + iw if gate0 + 2 * own_n + iw <= BLOCKS else 0
+    iwh0 = BLOCKS - index_query.IW_HELPERS
+    return (
+        iw == 2
+        and gate0 + own_n + iw <= iwh0
+        and (qkv0 + own_n <= iwh0 or qkv0 >= BLOCKS)
+        and max(SLICES, norm0) <= iwh0
+    )
+
 
 ROUTE = ("experts", "topk", "ug_groups", "swa_width")
 
@@ -161,6 +199,7 @@ def _front_key(key: MonoBuild):
         key.swa_width,
         shuffled=key.shuffled,
         tuned=key.tuned,
+        copies=key.tuned_tp4,
     )
 
 
@@ -172,6 +211,7 @@ def _back_key(key: MonoBuild):
         1 if key.compressed else 0,
         shuffled=key.shuffled,
         tuned=key.tuned,
+        copies=key.tuned_tp4,
     )
 
 
@@ -207,6 +247,13 @@ def scratch_layout(
     place({"krdy": (0, s * 8)})  # an index source's key table, a flag a token
     if timeline:
         place({"timeline": (0, BLOCKS * TL_POINTS * 8)})
+    if tp == 4:
+        # a TP4 index source's head-weight helper splits (``iw_help_at``), last: no region moves
+        place({"iwh": (0, index_query.help_bytes())})
+        # a TP4 target K2's CRDY / ARDY flag copies (``back.BackBuild.copies``), last too
+        place(back_copies(s, d))
+        # a TP4 target K1's XRDY / QRDY flag copies (``front.FrontBuild.copies``), last too
+        place(front_copies(s))
     return out
 
 
@@ -297,6 +344,13 @@ def build_mono_k1(key: MonoBuild):
     IW0 = (GATE0 + own_n) % BLOCKS  # the head weights' CTAs, past the gates'
     iw = 2 * -(-own_n // 16) if key.iq else 0
     QKV0 = IW0 + iw if GATE0 + 2 * own_n + iw <= BLOCKS else 0
+    # a TP4 index source of one token tile (``iw_help_at``): a head-weight CTA that reads
+    # its ten K splits (160 KB) alone delays its q wait, wq_b and index query to the end
+    # of K1. It keeps IW_KEEP splits; the rest run on the IW_HELPERS CTAs from IWH0, idle
+    # from their x wait to their q wait, and come back as tagged pairs. Each split's MFMA
+    # chain and the sum's split order are unchanged: the same bits
+    IWH0 = BLOCKS - index_query.IW_HELPERS
+    iw_help = iw_help_at(key)
     name = kernel_symbol(
         "dsv41_mono_k1",
         s=s,
@@ -307,6 +361,8 @@ def build_mono_k1(key: MonoBuild):
         **({"q": 1} if key.iq else {}),
         **_variant(key),
         **({"tu": 1} if key.tuned else {}),
+        **({"h4": 1} if iw_help else {}),
+        **({"f8": 1} if fkey.copies else {}),
     )
     keyed = key_tuple(key, SOURCES)
     half = peer_half_bytes(tp)
@@ -418,12 +474,19 @@ def build_mono_k1(key: MonoBuild):
                 "iw_out": iw_out,
             }
             flayout = {n: layout[n] for n in front_scratch(s, Dims(tp), key.tuned)}
+            if const_expr(fkey.copies):
+                # the polled flags' COPIES copies, in their trailing regions
+                flayout["xrdy"] = layout["xrdy_c"]
+                flayout["qrdy"] = layout["qrdy_c"]
             c = mb_front.front_context(
                 fkey, lds.front.peek(), fargs, scratch, tag, flayout
             )
             c["index"] = key.index
             if const_expr(key.iq):
                 c["iq_chains"] = index_query.iq_chains(s)
+            if const_expr(iw_help):
+                # the helpers' and the head-weight CTAs' loads IW_AHEAD steps ahead
+                c["iw_ahead"] = True
             if const_expr(key.timeline):
                 c["tl"] = timeline_row(scratch, layout["timeline"][0], bid)
             amb = Mailbox(tag)
@@ -514,7 +577,16 @@ def build_mono_k1(key: MonoBuild):
                         push = lambda row, h, w0, w1: push_head_pair(  # noqa: E731
                             cp, bases, pl["iwg"], row, h, [w0, w1]
                         )
-                    index_query.run_iw(c, c["args"], own_n, IW0, c["xl"], t0, push)
+                    help = None
+                    if const_expr(iw_help):
+                        help = scratch + fx.Int64(layout["iwh"][0])
+                        if bid >= IWH0:
+                            index_query.run_iw_help(
+                                c, c["args"], own_n, help, bid - IWH0, t0
+                            )
+                    index_query.run_iw(
+                        c, c["args"], own_n, IW0, c["xl"], t0, push, help
+                    )
 
             mb_front.run_front(
                 c,
@@ -1079,6 +1151,7 @@ def build_mono_k2(key: MonoBuild):
         i=key.index,
         **_variant(key),
         **({"tu": 1} if key.tuned else {}),
+        **({"c8": 1} if bkey.copies else {}),
     )
     keyed = key_tuple(key, SOURCES)
 
@@ -1179,6 +1252,10 @@ def build_mono_k2(key: MonoBuild):
                 "zrec": zrec,
             }
             blayout = {n: layout[n] for n in back_scratch(s, Dims(tp), tuned=key.tuned)}
+            if const_expr(bkey.copies):
+                # the polled flags' COPIES copies, in their trailing regions
+                blayout["crdy"] = layout["crdy_c"]
+                blayout["ardy"] = layout["ardy_c"]
             views = {"split": lds.split.peek(), "gemv": lds.gemv.peek()}
             c = mb_back.back_context(bkey, views, bargs, scratch, tag, blayout)
             if const_expr(key.timeline):

@@ -95,6 +95,9 @@ class BackBuild(msgspec.Struct, frozen=True):
     timeline: bool = False
     shuffled: bool = False  # wo_b in aiter's (16, 16) preshuffle (wo_a stays row-major)
     tuned: bool = False  # a tuned build's paths (``layer.MonoBuild.tuned``)
+    # a TP4 target build (``layer.MonoBuild.tuned_tp4``): the tuned build's CRDY / ARDY
+    # flag copies and sector stores of the split partials (placement and stores only)
+    copies: bool = False
 
 
 def plus(t0, v):
@@ -724,7 +727,7 @@ def back_context(key, lds, args: dict, scratch, tag, layout: dict) -> dict:
         "d": d,
         "ratio": key.ratio,
         "shuffled": key.shuffled,
-        "tuned": key.tuned,
+        "tuned": key.tuned or key.copies,
         # a tuned build's flag copies, this many pairs apart (``plan.flag_stride``)
         "crdy_stride": flag_stride(s * d.heads // 8),
         "ardy_stride": flag_stride(d.woa_tasks * cdiv(s, ROWS)),

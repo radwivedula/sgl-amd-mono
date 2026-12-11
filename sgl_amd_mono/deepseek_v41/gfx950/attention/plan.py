@@ -164,6 +164,28 @@ def front_scratch(s: int, d: Dims, tuned: bool = False) -> dict:
     )
 
 
+def front_copies(s: int) -> dict:
+    """A TP4 target K1's XRDY / QRDY flag copies (``front.FrontBuild.copies``): regions
+    of their own past every other one, so no region moves."""
+    return byte_layout(
+        [
+            ("xrdy_c", flag_pairs(WQKV_KPARTS * s, True) * PAIR),
+            ("qrdy_c", flag_pairs(s, True) * PAIR),
+        ]
+    )
+
+
+def back_copies(s: int, d: Dims) -> dict:
+    """A TP4 target K2's CRDY / ARDY flag copies (``back.BackBuild.copies``): regions
+    of their own past every other one, so no region moves."""
+    return byte_layout(
+        [
+            ("crdy_c", flag_pairs(s * d.heads // 8, True) * PAIR),
+            ("ardy_c", flag_pairs(d.woa_tasks * cdiv(s, ROWS), True) * PAIR),
+        ]
+    )
+
+
 def back_scratch(s: int, d: Dims, start: int = 0, tuned: bool = False) -> dict:
     """Return K2's scratch regions past ``start`` -> (byte offset, bytes) (``tuned``: the
     polled flags' copies)."""

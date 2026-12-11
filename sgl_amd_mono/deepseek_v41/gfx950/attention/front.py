@@ -108,6 +108,9 @@ class FrontBuild(msgspec.Struct, frozen=True):
     swa_width: int = WINDOW
     shuffled: bool = False  # wqkv and wq_b in aiter's (16, 16) preshuffle
     tuned: bool = False  # a tuned build's paths (``layer.MonoBuild.tuned``)
+    # a TP4 target build (``layer.MonoBuild.tuned_tp4``): the tuned build's XRDY / QRDY
+    # flag copies and the qkv partials polled as 16 B pairs (loads, polls, flag stores only)
+    copies: bool = False
 
 
 @flyc.jit
@@ -530,7 +533,7 @@ def front_context(key, lds, args: dict, scratch, tag, layout=None) -> dict:
         "d": d,
         "swa_width": key.swa_width,
         "shuffled": key.shuffled,
-        "tuned": key.tuned,
+        "tuned": key.tuned or key.copies,
         # a tuned build's flag copies, this many pairs apart (``plan.flag_stride``)
         "xrdy_stride": flag_stride(WQKV_KPARTS * s),
         "qrdy_stride": flag_stride(s),

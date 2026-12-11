@@ -93,14 +93,14 @@ class TestMonoDeepseekV41Tuned(CustomTestCase):
     (``--generic``): every output byte equal on the same inputs, at every width (each
     check's own tests run too, on both)."""
 
-    def _same(self, module: str, stem: str, *args: str) -> None:
+    def _same(self, module: str, stem: str, *args: str, tp: int = 2) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             for arm in ("tuned", "generic"):
                 cmd = [
                     sys.executable,
                     "-m",
                     "torch.distributed.run",
-                    "--nproc-per-node=2",
+                    f"--nproc-per-node={tp}",
                     f"--master-port={_free_port()}",
                     str(CHECKS / f"{module}.py"),
                     *args,
@@ -109,8 +109,8 @@ class TestMonoDeepseekV41Tuned(CustomTestCase):
                     *(("--generic",) if arm == "generic" else ()),
                 ]
                 result = subprocess.run(cmd, timeout=3600)
-                self.assertEqual(result.returncode, 0, f"{module} {arm} at TP2")
-            for rank in range(2):
+                self.assertEqual(result.returncode, 0, f"{module} {arm} at TP{tp}")
+            for rank in range(tp):
                 name = f"{stem}_rank{rank}.pt"
                 tuned = torch.load(os.path.join(tmp, "tuned", name))
                 generic = torch.load(os.path.join(tmp, "generic", name))
@@ -138,6 +138,20 @@ class TestMonoDeepseekV41Tuned(CustomTestCase):
         self._same(
             "check_k2", "k2", "--replays", "20", "--widths", SKEWED_WIDTHS, "--skewed"
         )
+
+
+@unittest.skipIf(_gfx950_gpus() < 4, "needs 4 gfx950 GPUs")
+class TestMonoDeepseekV41TP4(CustomTestCase):
+    """The TP4 target builds' flag copies and head-weight helpers (``MonoBuild.tuned_tp4``)
+    against the generic ones (``--generic``): every output byte equal on the same inputs."""
+
+    _same = TestMonoDeepseekV41Tuned._same
+
+    def test_k1_tp4_matches_generic(self):
+        self._same("check_k1", "k1", "--trials", "1", *_widths(), tp=4)
+
+    def test_k2_tp4_matches_generic(self):
+        self._same("check_k2", "k2", "--replays", "50", *_widths(), tp=4)
 
 
 if __name__ == "__main__":
