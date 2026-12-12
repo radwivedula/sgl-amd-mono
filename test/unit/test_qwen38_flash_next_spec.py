@@ -6,6 +6,7 @@ wrapper routes to its launch (and the guards that keep every draft step of up to
 requests on it), its build keys and its fallback forward. SGLang checks the
 declared requirements, the same way for every spec."""
 
+import ast
 import inspect
 from types import SimpleNamespace
 from unittest import mock
@@ -25,6 +26,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 import sgl_amd_mono
 from sgl_amd_mono.common.plan import key_tuple
+from sgl_amd_mono.qwen4_exp import spec as family
 from sgl_amd_mono.qwen38_flash_next import (
     HF_CONFIG,
     INDEXER_CONFIG,
@@ -77,7 +79,8 @@ def test_the_plugin_registers_the_target_and_the_draft():
     found, why = registry.find_spec(
         backend=sgl_amd_mono.BACKEND, architectures=[TARGET], isa="gfx950"
     )
-    assert found is q38.SPEC, why
+    # the Qwen4-Exp family spec, which selects this checkpoint's own
+    assert found is family.SPEC and family.model_spec(VL) is q38, why
     found, why = registry.find_spec(
         backend=sgl_amd_mono.BACKEND, architectures=[TARGET], isa="gfx942"
     )
@@ -346,6 +349,28 @@ def test_the_draft_reads_the_selection_on_sglangs_qsa_backend(
         step_backend.full_attn_backend = qsa
     monkeypatch.setattr(forward_context, "get_attn_backend", lambda: step_backend)
     assert SHARES_MTP_SPARSE_INDICES() is shared
+
+
+def test_every_name_the_draft_probes_by_string_is_declared():
+    # getattr/hasattr with a literal name read SGLang attributes that no import
+    # shows; each must be in SGLANG_READS, whose names test_contract.py checks
+    # against the installed SGLang (names passed in variables are not scanned)
+    tree = ast.parse(inspect.getsource(mtp))
+    probed = {
+        node.args[1].value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("getattr", "hasattr")
+        and len(node.args) > 1
+        and isinstance(node.args[1], ast.Constant)
+        and isinstance(node.args[1].value, str)
+    }
+    declared = {name for names in mtp.SGLANG_READS.values() for name in names}
+    assert "set_mtp_shared_sparse_indices" in probed
+    assert not probed - declared, (
+        f"declare in SGLANG_READS: {sorted(probed - declared)}"
+    )
 
 
 def test_the_draft_writes_the_buffer_its_input_does_not_overlap():
