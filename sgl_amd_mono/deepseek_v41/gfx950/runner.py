@@ -32,6 +32,7 @@ from .layer import (
     scratch_bytes,
     scratch_layout,
 )
+from .merge import build_mono_k2k1, merges
 from .stages.dims import Dims as MoeDims
 from .stages.moe_shape import EXPERTS
 from .stages.moe_shape import TOPK as ROUTE_TOPK
@@ -345,6 +346,9 @@ class DSV41MonoRunner:
         self.peer = PeerBuffer(2 * half + guard.FLAG_BYTES, group, rank, tp, dev)
         self.peer.bytes.zero_()
         self._kernels: dict = {}
+        # a deferred K2 (``k2``): (width, its build's variant, its arguments, its outputs)
+        self._pending = None
+        self._merge_flags: dict = {}
         # the index sources' indexer (``enable_k2i``): the target's runner only
         self.k2i = None
 
@@ -446,23 +450,80 @@ class DSV41MonoRunner:
         if key not in self._kernels:
             no_capture(f"K1 width {tokens}")
             self._kernels[key] = build_mono_k1(
-                MonoBuild(
-                    tokens,
-                    self.tp,
-                    kt=not index,
-                    fold=fold,
-                    index=index,
-                    shuffled=self.shuffled,
-                    fault_site=self.fault_site,
-                    fault_after=self.fault_after,
-                    timeline=self.timeline_on,
-                    tok_par=tok_par,
-                    iq=iq,
-                    generic=self.generic,
-                    **self.route_at(tokens),
-                )
+                self._k1_key(tokens, fold, index, iq, tok_par)
             )
         return self._kernels[key]
+
+    def _k1_key(self, tokens, fold, index, iq, tok_par) -> MonoBuild:
+        return MonoBuild(
+            tokens,
+            self.tp,
+            kt=not index,
+            fold=fold,
+            index=index,
+            shuffled=self.shuffled,
+            fault_site=self.fault_site,
+            fault_after=self.fault_after,
+            timeline=self.timeline_on,
+            tok_par=tok_par,
+            iq=iq,
+            generic=self.generic,
+            **self.route_at(tokens),
+        )
+
+    def _k2_key(self, tokens, compressed, index, tok_par) -> MonoBuild:
+        return MonoBuild(
+            tokens,
+            self.tp,
+            kt=True,
+            index=index,
+            compressed=compressed,
+            shuffled=self.shuffled,
+            fault_site=self.fault_site,
+            fault_after=self.fault_after,
+            timeline=self.timeline_on,
+            tok_par=tok_par,
+            generic=self.generic,
+            **self.route_at(tokens),
+        )
+
+    def merges(self, tokens: int, tok_par: bool = False) -> bool:
+        """Whether this width's K2 defers to launch with the next K1 (``merge.merges``)."""
+        key = (tokens, tok_par)
+        if key not in self._merge_flags:
+            self._merge_flags[key] = merges(
+                self._k2_key(tokens, True, False, tok_par),
+                self._k1_key(tokens, True, False, False, tok_par),
+            )
+        return self._merge_flags[key]
+
+    def k2k1_kernel(self, tokens, compressed, index2, index, iq, tok_par=False):
+        """K2 (compressed, index2) of a layer and the next layer's folding K1 (index,
+        iq) as one launch (``merge.build_mono_k2k1``)."""
+        iq = iq and self.iq_fused(tokens, tok_par)
+        key = (tokens, "k2k1", compressed, index2, index, iq, tok_par)
+        if key not in self._kernels:
+            no_capture(f"K2 + K1 width {tokens}")
+            self._kernels[key] = build_mono_k2k1(
+                self._k2_key(tokens, compressed, index2, tok_par),
+                self._k1_key(tokens, True, index, iq, tok_par),
+            )
+        return self._kernels[key]
+
+    @property
+    def deferred(self) -> bool:
+        """Whether a K2 waits for its K1 (``k2(defer=True)``)."""
+        return self._pending is not None
+
+    def flush(self) -> None:
+        """Launch a deferred K2 alone (none deferred: nothing)."""
+        p = self._pending
+        if p is not None:
+            self._pending = None
+            M, variant, args, _ = p
+            _run_compiled(
+                self.k2_kernel(M, *variant), *args, torch.cuda.current_stream()
+            )
 
     def precompile(
         self,
@@ -482,6 +543,14 @@ class DSV41MonoRunner:
             self.scratch(tokens, False)
         kernels = [self.k1_kernel(tokens, *v, tok_par=tok_par) for v in sorted(k1)]
         kernels += [self.k2_kernel(tokens, *v, tok_par=tok_par) for v in sorted(k2)]
+        if self.merges(tokens, tok_par):
+            # every K2 with every folding K1 after it, as one launch
+            kernels += [
+                self.k2k1_kernel(tokens, *v2, v1[1], v1[2], tok_par)
+                for v2 in sorted(k2)
+                for v1 in sorted(k1)
+                if v1[0]
+            ]
         if ffn:
             kernels.append(self.ffn_kernel(tokens))
         if k2i:
@@ -553,6 +622,7 @@ class DSV41MonoRunner:
         outs: tuple | None = None,
     ):
         """Run the FFN launch: attention TP reduce, FFN seam, MoE and all-reduce."""
+        self.flush()
         M = part.shape[0]
         if not self.supports(M):
             raise RuntimeError(f"DSv4.1 mono decode: {M} rows")
@@ -703,8 +773,7 @@ class DSV41MonoRunner:
             else (0, 0, 0)
         )
         iw_bits = struct.unpack("<i", struct.pack("<f", w.iw_scale))[0]
-        _run_compiled(
-            self.k1_kernel(M, fold, index, iq, tok_par),
+        args = (
             residual.data_ptr(),
             x.data_ptr(),
             post.data_ptr(),
@@ -753,8 +822,36 @@ class DSV41MonoRunner:
             self.peer.addresses.data_ptr(),
             self.rank,
             self.epoch.data_ptr(),
-            torch.cuda.current_stream(),
         )
+        p = self._pending
+        if p is not None:
+            self._pending = None
+            pM, variant, args2, outs = p
+            ins = (x, residual, post, comb, pre)
+            if (
+                fold
+                and pM == M
+                and variant[2] == tok_par
+                and all(a.data_ptr() == o.data_ptr() for a, o in zip(ins, outs))
+            ):
+                # K1 reads the deferred K2's outputs: one launch (``merge``)
+                _run_compiled(
+                    self.k2k1_kernel(M, variant[0], variant[1], index, iq, tok_par),
+                    *args2[:-5],
+                    *args[:-5],
+                    *args2[-5:],
+                    torch.cuda.current_stream(),
+                )
+                args = None
+            else:
+                self._pending = p
+                self.flush()
+        if args is not None:
+            _run_compiled(
+                self.k1_kernel(M, fold, index, iq, tok_par),
+                *args,
+                torch.cuda.current_stream(),
+            )
         return (
             self.q[:M],
             self.res_mid[:M],
@@ -778,11 +875,18 @@ class DSV41MonoRunner:
         keys: tuple | None = None,
         index: bool = False,
         tok_par: bool = False,
+        defer: bool = False,
     ):
         """Run K2 on K1's outputs: attention back, TP reduce, FFN seam, MoE and all-reduce.
 
         ``comp`` None: a window-only layer. ``index``: an index source; K2 first builds
-        the key table from ``keys``, whose top-k the indexer selected after K1."""
+        the key table from ``keys``, whose top-k the indexer selected after K1.
+
+        ``defer`` (the step's layer loop passes it): where ``merges``, K2 is not launched
+        yet: its outputs come back unwritten, and the next ``k1`` that reads them
+        launches K2 with that K1 (``merge``); any other reader must ``flush`` first. By
+        default K2 launches at once."""
+        self.flush()
         M = rows
         if not self.supports(M):
             raise RuntimeError(f"DSv4.1 mono decode: {M} rows")
@@ -819,8 +923,7 @@ class DSV41MonoRunner:
         else:  # unread
             table = (self.klen, self.klen, self.klen, self.no_topk, self.no_topk_lens)
         slot_ptr, *key_ptrs = (t.data_ptr() for t in table)
-        _run_compiled(
-            self.k2_kernel(M, compressed, index, tok_par),
+        args = (
             self.q.data_ptr(),
             swa.data_ptr(),
             swa.stride(0),
@@ -870,6 +973,10 @@ class DSV41MonoRunner:
             self.peer.addresses.data_ptr(),
             self.rank,
             self.epoch.data_ptr(),
-            torch.cuda.current_stream(),
         )
+        kernel = self.k2_kernel(M, compressed, index, tok_par)
+        if defer and self.merges(M, tok_par):
+            self._pending = (M, (compressed, index, tok_par), args, outs)
+        else:
+            _run_compiled(kernel, *args, torch.cuda.current_stream())
         return outs

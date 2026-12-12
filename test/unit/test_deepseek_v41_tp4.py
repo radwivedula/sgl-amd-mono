@@ -10,7 +10,7 @@ from sgl_amd_mono.deepseek_v41.gfx950.attention import index_query as IQ
 from sgl_amd_mono.deepseek_v41.gfx950.attention import plan as P
 from sgl_amd_mono.deepseek_v41.gfx950.token_par import token_par
 
-TP4_REGIONS = ("iwh", "crdy_c", "ardy_c", "xrdy_c", "qrdy_c")
+TP4_REGIONS = ("iwh", "crdy_c", "ardy_c", "xrdy_c", "qrdy_c", "grdy")
 
 
 def test_tuned_tp4_builds():
@@ -77,6 +77,8 @@ def test_tp4_scratch_regions_last(s):
         ("ardy_c", d.woa_tasks * P.cdiv(s, P.ROWS)),
     ):
         assert new[name][1] == P.COPIES * P.flag_stride(n) * P.PAIR
+    # a merged K2 + K1 launch's gate flags: a token each
+    assert new["grdy"][1] == s * 8
     # TP2 places none of them
     assert not set(TP4_REGIONS) & set(L.scratch_layout(s, 2, True, True, **route))
 

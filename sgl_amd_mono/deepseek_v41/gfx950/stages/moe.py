@@ -1840,9 +1840,10 @@ def moe_context(s, rs, lds, mb, bases, layout, scratch, args, rank, sym):
 
 
 @flyc.jit
-def run_moe(c, key, bid, before_ug=None):
+def run_moe(c, key, bid, before_ug=None, before_reduces=None):
     """The MoE stages, in order (``before_ug``: work for this CTA once its shared
-    expert's unit is done, off the routing's path)."""
+    expert's unit is done, off the routing's path; ``before_reduces``: every CTA's work
+    past its down tasks, ahead of the reduce loop, a merged K2 + K1 launch's)."""
     s, tid = key.tokens, c["tid"]
     router_tasks = c["rs"].router_tasks
     route0, shared0 = c["rs"].route0, c["rs"].shared0
@@ -1929,6 +1930,8 @@ def run_moe(c, key, bid, before_ug=None):
     stamp(c, 25)
     # token parallel: this rank's rows' sums alone, ``out`` from its first row
     cr = c if const_expr(c["own"] is None) else c["own_view"]
+    if const_expr(before_reduces is not None):
+        before_reduces()
     for task in range(first_task(bid, RED0), RED_TASKS, BLOCKS):
         stage_reduce(cr, task)
     stamp(c, 26)

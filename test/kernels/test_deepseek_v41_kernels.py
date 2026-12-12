@@ -153,6 +153,21 @@ class TestMonoDeepseekV41TP4(CustomTestCase):
     def test_k2_tp4_matches_generic(self):
         self._same("check_k2", "k2", "--replays", "50", *_widths(), tp=4)
 
+    def test_k2_k1_merged_matches_separate(self):
+        # the merged K2(l) + K1(l+1) launch (TP4, 6 rows) against two launches, bit for bit
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "torch.distributed.run",
+                "--nproc-per-node=4",
+                f"--master-port={_free_port()}",
+                str(CHECKS / "check_merge.py"),
+            ],
+            timeout=3600,
+        )
+        self.assertEqual(result.returncode, 0, "check_merge at TP4")
+
 
 if __name__ == "__main__":
     unittest.main()

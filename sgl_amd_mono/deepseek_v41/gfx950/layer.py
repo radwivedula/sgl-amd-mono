@@ -254,6 +254,8 @@ def scratch_layout(
         place(back_copies(s, d))
         # a TP4 target K1's XRDY / QRDY flag copies (``front.FrontBuild.copies``), last too
         place(front_copies(s))
+        # a merged K2 + K1 launch's gate flags, a token each (``merge``), last too
+        place({"grdy": (0, s * 8)})
     return out
 
 
@@ -811,8 +813,26 @@ def _seam_lds(s):
 
 
 @flyc.jit
-def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
-    """Run the FFN seam, the MoE, its all-reduce into ``a["out"]``, and the epoch update."""
+def run_ffn(
+    key: MonoBuild,
+    lds,
+    a: dict,
+    amb,
+    bases,
+    own,
+    rank,
+    ep,
+    part=None,
+    merged=False,
+    k1_pre=None,
+):
+    """Run the FFN seam, the MoE, its all-reduce into ``a["out"]``, and the epoch update.
+
+    ``merged``: the K2 of a merged K2 + K1 launch (``merge``): the gates store at device
+    scope and flag GRDY, and every CTA waits on every token's GRDY ahead of its reduce
+    loop (the K1 slice on this CTA reads the gates' outputs next). ``k1_pre`` then is
+    ``merge.slice_early``'s two loaders for that K1 slice: its mix weights go out before
+    the wait, its first rows after it."""
     s, tp = key.tokens, key.tp
     layout = scratch_layout(s, tp, key.timeline, key.tuned, **route_of(key))
     mkey = _moe_key(key)
@@ -873,6 +893,9 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
     normed = scratch + fx.Int64(layout["normed"][0])
     for region in ("lin", "pmix"):
         ca[region] = sreg(scratch, layout[region][0], region)
+    if const_expr(merged):
+        ca["gate_store"] = seam.store_dev
+        grdy = sreg(scratch, layout["grdy"][0], "grdy")
     mlayout = {n: layout[n] for n in moe.scratch_layout(mkey) if n not in COUNTERS}
     mlayout["xrdy"] = layout["xrdy_moe"]
     margs = moe.moe_args(
@@ -933,9 +956,24 @@ def run_ffn(key: MonoBuild, lds, a: dict, amb, bases, own, rank, ep, part=None):
         gpu.barrier()
         for t in range(first_task(bid, GATE0), own_n, BLOCKS):
             seam.stage_gate(ca, t)
+            if const_expr(merged):
+                publish(cb["put"], grdy, t, 1, tid == 0)
         stamp(ca, 23)
 
-    moe.run_moe(cb, mkey, bid, before_ug=gates)
+    if const_expr(merged):
+        # the next layer's slice loads (``merge.slice_early``): its mix weights ahead of
+        # the GRDY poll, its first rows (they read the gates' outputs) behind it, all
+        # ahead of the reduce's wait on the ranks' down partials
+        fn_loads, row_loads = k1_pre
+
+        def early():
+            fn_loads()
+            cb["poll"]([(grdy, t, 1) for t in range(own_n)])
+            row_loads()
+
+        moe.run_moe(cb, mkey, bid, before_ug=gates, before_reduces=early)
+    else:
+        moe.run_moe(cb, mkey, bid, before_ug=gates)
     stamp(ca, 27)
 
     def reset():
