@@ -1,5 +1,6 @@
-"""Qwen3.8-Flash-Next with --enable-amd-monokernel on one MI355X: NEXTN verify
-steps of up to 8 requests x 4 tokens run the 13 launches. The startup line shows
+"""Qwen3.8-Flash-Next with --enable-amd-monokernel on one MI355X: the covered
+NEXTN verify steps (4 tokens per request) run the 13 launches, and so do those of a
+server with 1 step and 2 draft tokens (2 tokens per request). The startup line shows
 the tested batches run them; batches step past the largest width and back (GSM8K
 at 16 requests), the accept length holds, the tokens of covered steps are scored
 again by the normal prefill path (KL consistency), and a passkey deep in a 126k
@@ -19,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import requests
-from qwen38_flash_next_server import ARGS, ENV, MODEL
+from qwen38_flash_next_server import ARGS, ARGS_ONE_STEP, ENV, FP8_MODEL, MODEL
 from sglang.test.kl_test_utils import (
     test_input_output_logprobs_match_helper as assert_logprobs_match,
 )
@@ -30,6 +31,10 @@ from sglang.test.test_utils import (
     popen_launch_server,
     terminate_and_kill_process_tree,
 )
+
+from sgl_amd_mono.qwen38_flash_next.spec import FP8_MAX_R, MAX_R
+
+MONO_MAX_R = FP8_MAX_R if FP8_MODEL else MAX_R
 
 # a cold FlyDSL cache compiles each batch size's launches at its first forward
 LAUNCH_TIMEOUT = 3600
@@ -49,13 +54,13 @@ PASSKEY_FILLER = (
 )
 
 
-def _launch(extra_env=None, extra_args=(), log=None):
+def _launch(extra_env=None, extra_args=(), log=None, args=ARGS):
     env = {**os.environ, **ENV, **(extra_env or {})}
     return popen_launch_server(
         MODEL,
         DEFAULT_URL_FOR_TEST,
         timeout=LAUNCH_TIMEOUT,
-        other_args=ARGS + ["--enable-amd-monokernel", *extra_args],
+        other_args=args + ["--enable-amd-monokernel", *extra_args],
         env=env,
         return_stdout_stderr=log,
     )
@@ -79,15 +84,19 @@ def _gsm8k(parallel: int, num_examples: int = 200):
     )
 
 
-class TestMonokernelVerify(CustomTestCase):
-    """NEXTN verify steps: above 8 requests (32 rows) the normal path."""
+class _Server(CustomTestCase):
+    """One server with the monokernels for the class's tests, its logs kept."""
+
+    args = ARGS
 
     @classmethod
     def setUpClass(cls):
         cls.logs = tuple(
             tempfile.NamedTemporaryFile("w+", suffix=s) for s in (".out", ".err")
         )
-        cls.process = _launch(extra_args=["--watchdog-timeout", "600"], log=cls.logs)
+        cls.process = _launch(
+            extra_args=["--watchdog-timeout", "600"], log=cls.logs, args=cls.args
+        )
 
     @classmethod
     def tearDownClass(cls):
@@ -96,26 +105,52 @@ class TestMonokernelVerify(CustomTestCase):
         for log in getattr(cls, "logs", ()):
             log.close()
 
+
+def _covered_steps_match_prefill():
+    # one batch within the largest covered width: every verify step runs the
+    # launches, and the prefill that scores the tokens again is the normal path
+    assert_logprobs_match(
+        DEFAULT_URL_FOR_TEST,
+        {MODEL: {"kl_div": KL_BOUND}},
+        MODEL,
+        max_samples=MONO_MAX_R,
+        max_new_tokens=256,
+    )
+
+
+class TestMonokernelVerify(_Server):
+    """NEXTN verify steps: above the checkpoint's limit, the normal path."""
+
     def test_a_the_tested_batches_run_the_monokernels(self):
         # routing is fixed at startup; without this, the other tests could pass on
         # the normal path alone
         logs = _logs(self.logs)
+        req_counts = list(range(1, MONO_MAX_R + 1))
+        # SGLang routes the architecture's family spec, which builds this
+        # checkpoint's own
         self.assertIn(
-            "monokernel qwen38_flash_next_hip on gfx950 runs target_verify steps of "
-            f"batch size {list(range(1, 9))} x 4 tokens",
+            "monokernel qwen4_exp_family on gfx950 runs target_verify steps of "
+            f"batch size {req_counts} x 4 tokens",
+            logs,
+        )
+        self.assertIn(
+            "monokernel qwen4_exp_family: qwen38_flash_next_hip serves this checkpoint",
             logs,
         )
         # the MTP draft's own steps: SGLang's capture check never sees them, so the
         # spec logs each draft key at its first launch (graph warmup included)
         self.assertIn("monokernel qwen38_flash_next MTP draft: draft extend", logs)
-        for key in (("DRAFT_EXTEND_V2", 1, 4), ("DECODE", 1, 1)):
-            self.assertIn(f"monokernel qwen38_flash_next MTP draft runs {key}", logs)
+        for mode in ("DRAFT_EXTEND_V2", "DECODE"):
+            pattern = rf"monokernel qwen38_flash_next MTP draft runs \('{mode}', (\d+),"
+            self.assertEqual(
+                sorted({int(r) for r in re.findall(pattern, logs)}), req_counts
+            )
 
     # Runs last: after eager verify steps of more than 8 requests, SGLang's QSA prefill
     # (_compact_kv) faults on the next long multi-prompt prefill, with the monokernel
     # on or off, so the KL and passkey prefills run first.
     def test_e_gsm8k_and_accept_length(self):
-        for parallel in (1, 4, 16):  # 16: past the largest width and back
+        for parallel in sorted({1, min(4, MONO_MAX_R), 16}):
             with self.subTest(parallel=parallel):
                 metrics = _gsm8k(parallel)
                 print(f"{parallel=} {metrics=}")
@@ -126,15 +161,7 @@ class TestMonokernelVerify(CustomTestCase):
         self.assertGreater(accept, ACCEPT_LENGTH_BOUND)
 
     def test_c_covered_steps_match_prefill(self):
-        # one batch within the largest covered width: every verify step runs the
-        # launches, and the prefill that scores the tokens again is the normal path
-        assert_logprobs_match(
-            DEFAULT_URL_FOR_TEST,
-            {MODEL: {"kl_div": KL_BOUND}},
-            MODEL,
-            max_samples=8,
-            max_new_tokens=256,
-        )
+        _covered_steps_match_prefill()
 
     def test_d_passkey_deep_in_a_long_prompt(self):
         # ~126k tokens: the two-level top-512 selection and long-context addressing
@@ -166,6 +193,49 @@ class TestMonokernelVerify(CustomTestCase):
         self.assertIn(str(key), r["choices"][0]["message"]["content"].split("</think>")[-1])  # fmt: skip
 
 
+class TestMonokernelVerifyOneStep(_Server):
+    """NEXTN with 1 step and 2 draft tokens: verify steps of 2 rows a request."""
+
+    args = ARGS_ONE_STEP
+
+    def test_a_the_tested_batches_run_the_monokernels(self):
+        logs = _logs(self.logs)
+        req_counts = list(range(1, MONO_MAX_R + 1))
+        # the widths of 2 rows a request only, from startup on
+        self.assertIn(
+            f"qwen4_exp_family on gfx950, widths {[2 * r for r in req_counts]} "
+            "(2 tokens a request)",
+            logs,
+        )
+        self.assertIn(
+            "monokernel qwen4_exp_family on gfx950 runs target_verify steps of "
+            f"batch size {req_counts} x 2 tokens",
+            logs,
+        )
+        # at 1 step the draft runs its extend only (no draft decode steps)
+        self.assertIn("monokernel qwen38_flash_next MTP draft: draft extend", logs)
+        # each key is (mode, requests, input tokens): 2 input tokens a request
+        pattern = (
+            r"monokernel qwen38_flash_next MTP draft runs "
+            r"\('DRAFT_EXTEND_V2', (\d+), (\d+)\)"
+        )
+        keys = {(int(r), int(n)) for r, n in re.findall(pattern, logs)}
+        self.assertEqual(sorted(keys), [(r, 2 * r) for r in req_counts])
+        self.assertNotIn("monokernel qwen38_flash_next MTP draft runs ('DECODE'", logs)
+
+    def test_b_covered_steps_match_prefill(self):
+        _covered_steps_match_prefill()
+
+    # Runs last, as in TestMonokernelVerify: past the largest width (16 requests x 2
+    # tokens run SGLang's forward) and back
+    def test_c_gsm8k(self):
+        for parallel in sorted({min(4, MONO_MAX_R), 16}):
+            with self.subTest(parallel=parallel):
+                metrics = _gsm8k(parallel)
+                print(f"{parallel=} {metrics=}")
+                self.assertGreater(metrics["score"], GSM8K_BOUND)
+
+
 class TestMonokernelCheck(CustomTestCase):
     def test_the_weights_and_every_step_are_within_the_bounds(self):
         # eager verify steps, each against SGLang's forward of the same step
@@ -182,7 +252,7 @@ class TestMonokernelCheck(CustomTestCase):
                 log=(out, err),
             )
             try:
-                _gsm8k(parallel=4, num_examples=16)
+                _gsm8k(parallel=min(4, MONO_MAX_R), num_examples=16)
             finally:
                 terminate_and_kill_process_tree(process)
             log = _logs((out, err))
@@ -193,6 +263,8 @@ class TestMonokernelCheck(CustomTestCase):
 
 
 class TestMonokernelFault(CustomTestCase):
+    expect_server_exit = True
+
     def test_a_stalled_wait_stops_the_server_without_tokens(self):
         # past startup (the epoch counts verify steps: 200 of them), the first wait
         # stalls; at the deadline (half the watchdog, 60 s at most) the launch stops
@@ -210,7 +282,13 @@ class TestMonokernelFault(CustomTestCase):
                     "SGLANG_PYSPY_DUMP_BEFORE_CRASH": "0",
                     "SGLANG_CUDA_COREDUMP_BEFORE_CRASH": "0",
                 },
-                extra_args=["--watchdog-timeout", "120"],
+                # one request: compile and capture batch size 1 only
+                extra_args=[
+                    "--watchdog-timeout",
+                    "120",
+                    "--cuda-graph-max-bs-decode",
+                    "1",
+                ],
                 log=(out, err),
             )
             try:

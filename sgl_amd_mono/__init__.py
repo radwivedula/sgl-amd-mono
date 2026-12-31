@@ -9,7 +9,15 @@ their forwards (``<model>/spec.py``, ``<model>/draft.py``) and its kernels per I
 entry point in ``pyproject.toml``), which registers each spec.
 """
 
+from __future__ import annotations
+
+import contextvars
+import importlib.util
 import os
+from typing import TYPE_CHECKING, Any, Callable, Optional, cast
+
+if TYPE_CHECKING:
+    from sgl_amd_mono.common.sglang_types import ServerArgsView
 
 __version__ = "0.1.0.dev0"
 
@@ -25,7 +33,13 @@ SPECS = {
         "DeepseekV4ForCausalLMDSpark",
         "deepseek_v41",
     ): "sgl_amd_mono.deepseek_v41.draft:SPEC",
+    (
+        "DeepseekV4ForCausalLMDSpark",
+        "deepseek_v4",
+    ): "sgl_amd_mono.deepseek_v4.draft:SPEC",
     ("Glm5NextForConditionalGeneration", None): "sgl_amd_mono.glm53_flash.spec:SPEC",
+    ("ErgoForCausalLM", None): "sgl_amd_mono.ergo.spec:SPEC",
+    ("DSparkDraftModel", "qwen3"): "sgl_amd_mono.ergo.draft:SPEC",
     ("GlmMoeDsaForCausalLM", None): "sgl_amd_mono.glm53.spec:SPEC",
     ("GlmMoeDsaForCausalLMNextN", None): "sgl_amd_mono.glm53.draft:SPEC",
     # MiniMax-M3.1-Flash, under the MiniMax-M3 architecture
@@ -43,46 +57,150 @@ SPECS = {
     ): "sgl_amd_mono.qwen35_a17b.spec:SPEC",
     # the MTP draft routes its own steps (qwen38_flash_next/draft.py)
     ("Qwen4ExpForCausalLMMTP", None): "sgl_amd_mono.qwen38_flash_next.draft:SPEC",
-    (
-        "Qwen4ExpForConditionalGeneration",
-        None,
-    ): "sgl_amd_mono.qwen38_flash_next.spec:SPEC",
+    # Qwen3.8-Flash-Next and Qwen4-35B-A3B share the architecture: the spec selects
+    # the checkpoint's own (qwen4_exp/spec.py)
+    ("Qwen4ExpForConditionalGeneration", None): "sgl_amd_mono.qwen4_exp.spec:SPEC",
     ("MuseSparkForConditionalGeneration", None): "sgl_amd_mono.muse_spark.spec:SPEC",
     ("DFlash2DraftModel", None): "sgl_amd_mono.muse_spark.draft:SPEC",
 }
 
-# The SGLang names this module reads (test/unit/test_contract.py pins them)
-SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
-        "register",
-        "register(model_type)",
-    )
+# The other implementations of a model's monokernels (another kernel language, e.g.
+# Gluon), by name and then as in SPECS. ``--enable-amd-monokernel <name>`` runs one,
+# a bare ``--enable-amd-monokernel`` the spec in SPECS (the model's default). An
+# implementation lists its draft spec too where it has one; without it the draft
+# runs SGLang's forward. Names are lowercase letters, digits and underscores.
+IMPLEMENTATIONS: dict[str, dict[tuple[str, Optional[str]], str]] = {
+    "tlx": {
+        (
+            "MuseSparkForConditionalGeneration",
+            None,
+        ): "sgl_amd_mono.muse_spark.muse_tlx.spec:SPEC",
+    },
 }
+
+
+def backend_of(implementation: Any) -> str:
+    """The backend SGLang looks a spec up under for ``--enable-amd-monokernel
+    [IMPLEMENTATION]`` (``sglang.kernels.plugin_kernels.amd.spec.backend_of``):
+    BACKEND for the bare flag, ``"<BACKEND>-<name>"`` for a named implementation.
+    An SGLang whose flag takes no value only ever looks up BACKEND."""
+    return BACKEND if implementation is True else f"{BACKEND}-{implementation}"
+
+
+# The SGLang names this module reads (test/unit/test_contract.py pins them)
+_RESOLVING_CFG: contextvars.ContextVar[Optional[ServerArgsView]] = (
+    contextvars.ContextVar("sgl_amd_mono_resolving_cfg", default=None)
+)
+_MONOKERNEL_HOOK_INSTALLED = False
+
+
+def resolving_config() -> Optional[ServerArgsView]:
+    """Active ResolvingConfig inside handle_monokernel, or None outside it."""
+    return _RESOLVING_CFG.get()
+
+
+def _install_monokernel_resolution_hook() -> None:
+    """Expose ``ResolvingConfig`` to specs during ``handle_monokernel``.
+
+    Requires SGLang >= sgl-project/sglang#63026 (20261230 ROCm image) so models
+    using ``--disable-cuda-graph-padding`` keep exact ``cuda_graph_bs`` sizes.
+    """
+    global _MONOKERNEL_HOOK_INSTALLED
+    if _MONOKERNEL_HOOK_INSTALLED:
+        return
+    try:
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
+    except ImportError:
+        return
+
+    def _scope_resolving_cfg(
+        server_args: ServerArgsView, previous: Callable[[ServerArgsView], None]
+    ) -> None:
+        cfg_token = _RESOLVING_CFG.set(
+            cast("ServerArgsView", resolving_view(server_args))
+        )
+        try:
+            previous(server_args)
+        finally:
+            _RESOLVING_CFG.reset(cfg_token)
+
+    try:
+        register_resolution_hook("handle_monokernel")(_scope_resolving_cfg)
+        _MONOKERNEL_HOOK_INSTALLED = True
+    except ValueError:
+        return
+
+
+def _model_forward_api():
+    # An older host can still use the independent --enable-amd-monokernel specs.
+    installer = "sglang.srt.kernel_plugins.model_forward"
+    try:
+        if importlib.util.find_spec(installer) is None:
+            return None
+    except ModuleNotFoundError as exc:
+        if not exc.name or not installer.startswith(exc.name):
+            raise
+        return None
+    import sglang.kernels.plugin_kernels.megakernel.spec as providers
+
+    return providers
+
+
+_FORWARD_HOOK_INSTALLED = False
+
+
+def _register_model_forward() -> None:
+    global _FORWARD_HOOK_INSTALLED
+    providers = _model_forward_api()
+    if providers is None:
+        return
+
+    for architecture in (
+        "MiniMaxM3SparseForConditionalGeneration",
+        "MiniMaxM3SparseForCausalLM",
+    ):
+        providers.register(
+            architecture=architecture,
+            target="rocm",
+            path="sgl_amd_mono.minimax_m31.serving.forward:SPEC",
+        )
+
+    if not _FORWARD_HOOK_INSTALLED:
+        from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
+
+        from .minimax_m31.serving import settings
+
+        register_resolution_hook("handle_cuda_graph_config")(
+            settings.resolve_graph_defaults
+        )
+        register_resolution_hook("handle_model_specific_adjustments")(
+            settings.resolve_defaults
+        )
+        _FORWARD_HOOK_INSTALLED = True
 
 
 def register_specs() -> None:
     """The plugin entry point, which SGLang runs in every process."""
-    try:
-        from sglang.kernels.plugin_kernels.amd.spec import register
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels.spec import register
+    from sglang.kernels.plugin_kernels.amd.spec import register
 
     # SGLANG_AMD_MONO_MUSE_DRAFT=0: the Muse Spark DFlash2 draft is not registered, so SGLang runs the draft's own
     # forward (a stack whose draft configuration the draft kernels do not read) while the target runs the kernels
     skip = set()
     if os.environ.get("SGLANG_AMD_MONO_MUSE_DRAFT", "1") == "0":
         skip.add("sgl_amd_mono.muse_spark.draft:SPEC")
-    for (architecture, model_type), path in SPECS.items():
-        if path in skip:
-            continue
-        register(
-            backend=BACKEND, architecture=architecture, path=path, model_type=model_type
-        )
-
-    # SGLANG_AMD_MONO_ROCM_LLVM=<llvm prefix, e.g. /opt/rocm/llvm>: compile this
-    # package's kernels with that LLVM instead of FlyDSL's bundled one (common/rocm_codegen.py)
-    llvm_dir = os.environ.get("SGLANG_AMD_MONO_ROCM_LLVM")
-    if llvm_dir:
-        from sgl_amd_mono.common import rocm_codegen
-
-        rocm_codegen.install(llvm_dir)
+    tables = [(BACKEND, SPECS)] + [
+        (backend_of(name), specs) for name, specs in IMPLEMENTATIONS.items()
+    ]
+    for backend, specs in tables:
+        for (architecture, model_type), path in specs.items():
+            if path in skip:
+                continue
+            register(
+                backend=backend,
+                architecture=architecture,
+                path=path,
+                model_type=model_type,
+            )
+    _install_monokernel_resolution_hook()
+    _register_model_forward()

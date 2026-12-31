@@ -33,27 +33,22 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
 from sgl_amd_mono.common import guard
-from sgl_amd_mono.common.plan import kernel_sources, key_tuple
-from sgl_amd_mono.common.sync import Mailbox, preg, sreg
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layer as k2
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950._k3 import KernelAbi, shift
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.layout import need
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import layout as L
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import mx_layout as QL
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.common import (
+from sgl_amd_mono.common.ops import CM_DEV, ld_i32, load_ptr64, peer_bases, uniform
+from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
     WAVES,
+    kernel_sources,
+    key_tuple,
     pair_layout,
-    peer_bases,
 )
-from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import (
-    CM_DEV,
-    ld_i32,
-    ld_ptr64,
-    traced,
-    uniform,
-)
+from sgl_amd_mono.common.sync import Mailbox, preg, shift, sreg
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layer as k2
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950._k3 import KernelAbi
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.layout import need
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import layout as L
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import mx_layout as QL
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import traced
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.stages import gemv, moe
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.stages import norm as N
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.stages.moe import (
@@ -96,6 +91,7 @@ class LayerBuild(msgspec.Struct, frozen=True):
     tokens: int
     eps: float = 1e-6  # post_attention_layernorm
     oq: bool = True  # out_proj / o_proj MXFP4 (ASM FP4 GEMM layout)
+    oh: bool = False  # out_proj rotated by Hadamard-32 (sgl-project/sglang#46059)
     og: bool = False  # o_proj's input is core x sigmoid(gate) (full attention)
     # SGLANG_AMD_MONO_FAULT_INJECT: the wait this rank stalls at (0: none), once
     # fault_after steps have run
@@ -298,6 +294,7 @@ def build_layer(key: LayerBuild):
         return _LAYER[key]
     s = key.tokens
     need(1 <= s <= MAXT, f"{s} rows, layer_block takes 1..{MAXT}")
+    need(key.oq or not key.oh, "oh rotates the MXFP4 out_proj: it needs oq")
     scr = layer_scratch_layout(key)
     max_u = s * TOPK + 1  # distinct experts the step can touch + the fused shared
     d = MOE
@@ -332,7 +329,9 @@ def build_layer(key: LayerBuild):
         rs: fx.Array[fx.Float32, 16, 16]
 
     keyed = key_tuple(key, SOURCES)
-    name = f"qwen38_mono_layer_s{s}_o{int(key.oq)}_a{int(key.og)}"
+    name = (
+        f"qwen38_mono_layer_s{s}_o{int(key.oq)}_a{int(key.og)}{'_h1' if key.oh else ''}"
+    )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def klayer(
@@ -365,7 +364,7 @@ def build_layer(key: LayerBuild):
         st_lds = alloc.allocate(StageLds)
         xl, dl = st_lds.x.peek(), st_lds.down.peek()
         mb = Mailbox(step_tag(epoch, layer))
-        own = ld_ptr64(peers, rank)
+        own = load_ptr64(peers, rank)
         # every wait of this launch runs under the guard (deadline, error words);
         # a failure flags every rank through the peer buffers' flags region
         with guard.scope(
@@ -400,6 +399,7 @@ def build_layer(key: LayerBuild):
                 "rank": rank,
                 "eps": key.eps,
                 "oq": key.oq,
+                "oh": key.oh,
                 "og": key.og,
                 "shuffled": True,
                 "u1": key.u1,

@@ -29,6 +29,7 @@ from sglang.test.test_utils import (
 )
 from test_qwen35_a17b_fp8_server import (
     GSM8K_BOUND,
+    GSM8K_PROMPT,
     KL_BOUND,
     LAUNCH_TIMEOUT,
     _refuse_if_devices_are_busy,
@@ -76,8 +77,10 @@ class TestMonokernelVerify(CustomTestCase):
                 temperature=1.0,
                 top_p=0.95,
                 seed=42,
-                sgl_eval_thinking=True,
-            )
+                # thinking off, as in test_qwen35_a17b_fp8_server.py
+                sgl_eval_thinking=False,
+            ),
+            prompt_yaml=GSM8K_PROMPT,
         )
         print(f"{metrics=}")
         self.assertGreater(metrics["score"], GSM8K_BOUND)
@@ -140,13 +143,20 @@ class TestMonokernelCheck(CustomTestCase):
 
 
 class TestMonokernelFault(CustomTestCase):
+    expect_server_exit = True
+
     def test_a_stalled_rank_stops_the_server_without_tokens(self):
         with (
             tempfile.NamedTemporaryFile("w+", suffix=".out") as out,
             tempfile.NamedTemporaryFile("w+", suffix=".err") as err,
         ):
             process = _launch(
-                extra_env={"SGLANG_AMD_MONO_FAULT_INJECT": "1:1:100"},
+                extra_env={
+                    "SGLANG_AMD_MONO_FAULT_INJECT": "1:1:100",
+                    "HSA_DISABLE_COREDUMP_ON_EXCEPTION": "1",
+                    "SGLANG_PYSPY_DUMP_BEFORE_CRASH": "0",
+                    "SGLANG_CUDA_COREDUMP_BEFORE_CRASH": "0",
+                },
                 log=(out, err),
             )
             try:

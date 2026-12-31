@@ -3,7 +3,7 @@
 forward (RFC #43949).
 
 SGLang's runtime switches the model's forward at attach: a routed NEXTN verify
-step (1 to 8 requests x 4 or 2 tokens, one draft chain) runs ``_Built.forward`` here,
+step (4 or 2 tokens per request, one draft chain) runs ``_Built.forward`` here,
 which takes and returns what ``Qwen4ExpForConditionalGeneration.forward`` does.
 The whole model runs in 13 launches (``gfx950/runner.py``): layer 0 behind the
 prelude (the token embedding and the PLE n-gram history), layers 1-3 behind layer
@@ -15,7 +15,7 @@ reads, as SGLang's forward hands them on.
 The kernels read SGLang's weights in place, except the copies logged at startup:
 the hyper-connection mixers and the router (with the shared expert's gate) packed
 for the MFMA tiles, the GDN layers' A (-exp(A_log)), dt_bias and gated-norm weight
-in f32, the FP8 projections SGLang keeps row-major (in_proj_ba: N is not a
+in f32, the Quark FP8 projections SGLang keeps row-major (in_proj_ba: N is not a
 multiple of 64) zero-padded in AITER's shuffle, the PLE projections packed, and
 the PLE n-gram metadata as one table. The bf16 RoPE table is SGLang's own cast.
 
@@ -33,63 +33,71 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import os
+from typing import TYPE_CHECKING
 
 import torch
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Numerics,
+    NumericsKind,
+    Requirements,
+)
 
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Numerics,
-        NumericsKind,
-        Requirements,
-    )
-
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.qwen38_flash_next import (
+from sgl_amd_mono.qwen38_flash_next.config import (
+    FP8_MAX_R,
     HF_CONFIG,
     INDEXER_CONFIG,
     LAYER_PATTERN,
     MAX_CTX,
+    NUM_HIDDEN_LAYERS,
 )
+
+if TYPE_CHECKING:
+    from sgl_amd_mono.common.sglang_types import ServerArgsView
 
 logger = logging.getLogger(__name__)
 
 MAX_R = 8  # requests a launch takes at most (``gfx950/config.MAX_R``)
-# the verify rows a request the launches serve: NEXTN's 3 steps and 4 draft tokens,
-# or 1 step and 2 (the kernels take R requests x L rows); the served count is the
-# server's --speculative-num-draft-tokens
+# the verify rows a request the launches serve (the kernels take R requests x L
+# rows): NEXTN's 3 steps and 4 draft tokens, or 1 step and 2. The served count is
+# the server's --speculative-num-draft-tokens
 TOKEN_CHOICES = (2, 4)
 TP = 1
 
 
 def tokens() -> int:
-    """The verify rows a request of this server: its speculative draft tokens."""
+    """The verify rows a request of this server: its speculative draft tokens
+    (SGLang's admission refuses a count outside ``TOKEN_CHOICES``)."""
     from sglang.srt.runtime_context import get_spec
 
-    n = int(get_spec().speculative_num_draft_tokens)
-    if n not in TOKEN_CHOICES:
-        raise ValueError(
-            f"Qwen3.8-Flash-Next monokernel: {n} draft tokens a request, the "
-            f"launches serve {TOKEN_CHOICES}"
-        )
-    return n
+    return int(get_spec().speculative_num_draft_tokens)
 
 
-# the verify widths: whole requests of 4 rows up to 8 requests, and of 2 rows up to
-# 8 requests. At 2 tokens the binding also keys widths 20-32 as 10-16 requests;
-# takes() refuses those, so they run SGLang's forward
+def _served_tokens() -> int | None:
+    """The draft tokens a request of the server being set up: from the arguments
+    SGLang is resolving (``handle_monokernel``), else from its published spec
+    config; None before either, or without speculative decoding."""
+    from sgl_amd_mono import resolving_config
+
+    cfg = resolving_config()
+    if cfg is None:
+        from sglang.srt.runtime_context import get_spec
+
+        try:
+            cfg = get_spec()
+        except ValueError:  # not published yet
+            return None
+    if cfg.speculative_algorithm is None:
+        return None
+    return int(cfg.speculative_num_draft_tokens)
+
+
+# the verify widths of every served count: whole requests, up to 8; SPEC.widths()
+# keeps the server's own count's
 WIDTHS = tuple(sorted({r * t for t in TOKEN_CHOICES for r in range(1, MAX_R + 1)}))
 # the kernel's GDN SSM state dtypes (``gfx950/config.MonoBuild.ssm_bf16``)
 SSM_DTYPES = (torch.float32, torch.bfloat16)
@@ -97,11 +105,12 @@ SSM_DTYPES = (torch.float32, torch.bfloat16)
 # The SGLang names this module reads, by file under the sglang package (``f(p)``: a
 # parameter, ``"x"``: a string literal); test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "MONOKERNEL_API_VERSION",
         "DeviceLimits",
         "Feature",
         "MonoSpec",
+        "MonoSpec.widths(isa)",
         "Numerics",
         "NumericsKind",
         "Requirements",
@@ -112,9 +121,7 @@ SGLANG_READS = {
         "deadline_s",
         "copies",
     ),
-    "srt/kernel_plugins/amd/binding.py|srt/monokernels/runtime.py": (
-        '"target_verify"',
-    ),
+    "srt/kernel_plugins/amd/binding.py": ('"target_verify"',),
     "srt/arg_groups/fields/*.py": (
         "speculative_algorithm",
         "speculative_eagle_topk",
@@ -130,10 +137,10 @@ SGLANG_READS = {
         "expert_distribution_recorder_mode",
         "kv_cache_dtype",
         "enable_hisparse",
-        "context_length",
     ),
     # NEXTN resolves to EAGLE
     "srt/arg_groups/speculative_hook.py": ('"EAGLE"', '"NEXTN"'),
+    "srt/arg_groups/model_override_base.py": ("_model_config",),
     "srt/configs/qwen4_exp.py": (
         "text_config",
         "hc_count",
@@ -167,7 +174,7 @@ SGLANG_READS = {
         "max_position_embeddings",
     ),
     "srt/configs/mamba_utils.py": ("mamba2_state_dtype", "conv", "temporal"),
-    "srt/configs/model_config.py": ("context_len",),
+    "srt/configs/model_config.py": ("context_len", "hf_config"),
     "srt/environ.py": (
         "SGLANG_USE_AITER",
         "SGLANG_SIMULATE_UNIFORM_EXPERTS",
@@ -216,7 +223,9 @@ SGLANG_READS = {
 
 # The launches' logits and hidden states (the residual streams after the last
 # layer) against SGLang's forward of the same eager verify step (check mode), on
-# the step's worst row. The launches matched a reference implementation bitwise
+# the step's worst row. Native FP8 is not bitwise: the scaled partial sums and
+# the routed expert combine have a different reduction order from stock.
+# On MXFP4 the launches matched a reference implementation bitwise
 # over 534 steps (every launch's stream), so the gap is SGLang's own noise: its
 # AITER MXFP4 MoE differs by about 2.6e-3 between two identical forwards, and 48
 # layers grow that to a per-row logits rel of about 0.18 between two SGLang
@@ -259,7 +268,60 @@ def _context_reason(context_len) -> list[str]:
     return []
 
 
-def _config_disable_reasons(cfg, hf_config) -> list[str]:
+def _block_fp8(hf_config) -> bool | None:
+    """True for native block-FP8, False for Quark, None for any other format."""
+    quant = getattr(hf_config, "quantization_config", None) or {}
+    method = quant.get("quant_method")
+    if method == "quark":
+        return False
+    if (
+        method == "fp8"
+        and quant.get("activation_scheme") == "dynamic"
+        and quant.get("weight_block_size") in ([128, 128], (128, 128))
+    ):
+        return True
+    return None
+
+
+_QUANTIZATION_REASON = (
+    "needs the Quark MXFP4 checkpoint or native FP8 with dynamic activations "
+    "and 128x128 weight blocks"
+)
+
+
+def _serving_max_reqs(hf_config) -> int:
+    return FP8_MAX_R if _block_fp8(hf_config) else MAX_R
+
+
+class _FlashNextMonoSpec(MonoSpec, frozen=True):
+    """Keep the wider stock graphs while routing only the checkpoint's faster widths:
+    whole requests of the server's own draft tokens (as ``kimi_k3``'s spec does), up
+    to the checkpoint's request limit."""
+
+    def widths(self, isa: str) -> tuple[int, ...]:
+        from sglang.srt.runtime_context import process_model_config
+
+        from sgl_amd_mono import resolving_config
+
+        cfg = resolving_config()
+        if cfg is not None:
+            model_config = getattr(cfg, "_model_config", None)
+        else:
+            try:
+                model_config = process_model_config()
+            except ValueError:  # no published config outside a server
+                model_config = None
+        max_reqs = _serving_max_reqs(getattr(model_config, "hf_config", None))
+        L = _served_tokens()
+        counts = TOKEN_CHOICES if L is None else (L,)
+        return tuple(
+            w
+            for w in super().widths(isa)
+            if any(w % t == 0 and w <= max_reqs * t for t in counts)
+        )
+
+
+def _config_disable_reasons(cfg: ServerArgsView, hf_config) -> list[str]:
     """What ``SPEC.requires`` cannot state: the nested text config (its shapes, layer
     pattern and PLE layer), the checkpoint's quantization, the GDN state dtypes,
     the context length, and FlyDSL."""
@@ -273,18 +335,14 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         if getattr(t, k, None) != v
     ]
     layer_types = list(getattr(t, "layer_types", None) or ())
-    pattern = list(LAYER_PATTERN) * (HF_CONFIG["num_hidden_layers"] // 4)
+    pattern = list(LAYER_PATTERN) * (NUM_HIDDEN_LAYERS // 4)
     if layer_types != pattern:
         reasons.append(
             "layer_types: the kernel runs 3 linear-attention layers, then a "
             "full-attention one, over 48 layers"
         )
-    quant = getattr(hf_config, "quantization_config", None) or {}
-    if quant.get("quant_method") != "quark":
-        reasons.append(
-            f"needs the Quark checkpoint (MXFP4 experts, FP8 attention and GDN "
-            f"projections, FP8 PLE table), got {quant.get('quant_method')!r}"
-        )
+    if _block_fp8(hf_config) is None:
+        reasons.append(_QUANTIZATION_REASON)
     dtypes = mamba2_state_dtype(hf_config)
     if dtypes.conv != torch.bfloat16 or dtypes.temporal not in SSM_DTYPES:
         reasons.append(
@@ -292,8 +350,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
             "reads a bf16 conv state and an f32 or bf16 SSM state"
         )
     reasons += _context_reason(
-        getattr(cfg, "context_length", None)
-        or getattr(t, "max_position_embeddings", None)  # fmt: skip
+        cfg.context_length or getattr(t, "max_position_embeddings", None)
     )
     if not _has_flydsl():
         reasons.append("needs FlyDSL")
@@ -305,6 +362,9 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
 
     from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
 
+    block_fp8 = _block_fp8(hf_config)
+    if block_fp8 is None:
+        return [_QUANTIZATION_REASON]
     m, p = model.model, get_parallel()
     reasons = []
     widths = (p.tp_size, p.pp_size, p.attn_cp_size, p.moe_ep_size)
@@ -327,7 +387,7 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         has_ple = getattr(layer, "ple", None) is not None
         if has_ple != (i == 1):
             reasons.append(f"layer {i}: the kernel runs PLE on layer 1 only")
-        reasons += weights.layer_reasons(layer, i, kind)
+        reasons += weights.layer_reasons(layer, i, kind, block_fp8=block_fp8)
     if getattr(m.layers[1], "ple", None) is not None:
         reasons += weights.ngram_reasons(m.layers[1].ple)
     reasons += weights.mixer_reasons(getattr(m, "hyper_connection_mixer", None))
@@ -350,17 +410,7 @@ class _Built:
 
     def __init__(self, lm, runner):
         self.lm, self.runner = lm, runner
-        self.check = os.environ.get("SGLANG_AMD_MONO_CHECK", "0") == "1"
-        self.L = tokens()
-
-    def takes(self, key) -> bool:
-        """Whether the launches run a step of ``key``: a target verify of the
-        served draft tokens a request, up to ``MAX_R`` requests."""
-        return (
-            key.forward_mode == "target_verify"
-            and key.tokens_per_request == self.L
-            and key.batch_size <= MAX_R
-        )
+        self.check = check_enabled()
 
     def forward(
         self,
@@ -373,13 +423,11 @@ class _Built:
         *_,
         **__,
     ):
-        """``Qwen4ExpForConditionalGeneration.forward`` for a routed verify step."""
-        lm, key = self.lm, plan.key
-        if not self.takes(key):
-            # an eager step the launches do not take: SGLang's forward
-            return type(lm).forward(
-                lm, input_ids, positions, forward_batch, get_embedding, pp_proxy_tensors
-            )
+        """``Qwen4ExpForConditionalGeneration.forward`` for a routed verify step:
+        SGLang routes only the keys of ``SPEC.widths()`` (through the Qwen4-Exp
+        family spec), the server's own draft tokens a request, up to the
+        checkpoint's request limit (``_serving_max_reqs``)."""
+        lm = self.lm
         checking = self.check and not torch.cuda.is_current_stream_capturing()
         ref = None
         if checking:
@@ -412,15 +460,20 @@ def _build(model, hf_config, ctx) -> _Built:
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Qwen3.8-Flash-Next monokernel: build inside a capture")
     t, m = _text(hf_config), model.model
+    block_fp8 = _block_fp8(hf_config)
+    assert block_fp8 is not None
     kinds = _kinds(t)
     params = weights.param_ptrs(model)
     layers = {
-        i: weights.layer_views(m.layers[i], i, kind, ctx.copies, params)
+        i: weights.layer_views(
+            m.layers[i], i, kind, ctx.copies, params, block_fp8=block_fp8
+        )
         for i, kind in enumerate(kinds)
     }
     final = weights.mixer_views(m.hyper_connection_mixer, ctx.copies, params)
     ngram = weights.ngram_views(m.layers[1].ple, ctx.copies, params)
     rope = m.layers[3].rotary_emb
+    L = tokens()
     runner = VerifyRunner(
         kinds=kinds,
         layers=layers,
@@ -429,31 +482,33 @@ def _build(model, hf_config, ctx) -> _Built:
         embed_w=m.embed_tokens.weight,
         # SGLang's bf16 cast of its RoPE table, kept while the table is
         cos_sin=lambda: rope.cos_sin_cache_as(torch.bfloat16),
-        ntok=tokens(),
-        max_reqs=MAX_R,
+        ntok=L,
+        max_reqs=_serving_max_reqs(hf_config),
         eos_token_id=int(t.eos_token_id),
         device=m.embed_tokens.weight.device,
         fault=guard.fault_injection(0),
+        block_fp8=block_fp8,
     )
     runner.set_deadline(ctx.deadline_s)
     built = _Built(model, runner)
     if built.check:
         from sgl_amd_mono.qwen38_flash_next import check
 
-        check.weights(model, kinds)
+        check.weights(model, kinds, block_fp8=block_fp8)
     # The launches compile the cache strides in, and SGLang sizes the caches after
     # the build: each batch size's launches compile at its first forward (the
     # decode graph runner's eager warmup), then come from FlyDSL's disk cache.
     logger.info(
-        "Qwen3.8-Flash-Next monokernel: %d launches a verify step; each batch size "
+        "Qwen3.8-Flash-Next monokernel (%s): %d launches a verify step; each batch size "
         "of %s compiles at its first forward (minutes on a cold FlyDSL cache)",
+        "block-FP8" if block_fp8 else "MXFP4",
         len(runner.plans),
-        sorted(w // tokens() for w in ctx.widths),
+        sorted(w // L for w in ctx.widths),
     )
     return built
 
 
-SPEC = MonoSpec(
+SPEC = _FlashNextMonoSpec(
     name="qwen38_flash_next_hip",
     devices={
         "gfx950": DeviceLimits(widths=WIDTHS, tp_sizes=(TP,), resident_blocks=BLOCKS)
@@ -472,15 +527,15 @@ SPEC = MonoSpec(
             # sets the draft tokens to steps + 1 at topk 1)
             "speculative_algorithm": frozenset({"EAGLE"}),
             "speculative_eagle_topk": frozenset({1}),
-            "speculative_num_steps": frozenset({1, 3}),
-            "speculative_num_draft_tokens": frozenset({2, 4}),
+            "speculative_num_steps": frozenset(t - 1 for t in TOKEN_CHOICES),
+            "speculative_num_draft_tokens": frozenset(TOKEN_CHOICES),
             # the launches read the committed GDN state and write every draft
             # token's state to the verify scratch; ReplaySSM keeps neither
             "enable_linear_replayssm": frozenset({False}),
             "enable_linear_replayssm_spec": frozenset({False}),
             # the prelude gathers the PLE n-gram table on the GPU
             "ple_offload_embedding": frozenset({None, False}),
-            # the shared expert runs as expert 512 of the fused MXFP4 experts
+            # the shared expert runs as expert 512 of the fused experts
             "disable_shared_experts_fusion": frozenset({False}),
             "moe_runner_backend": frozenset({"auto", "aiter"}),
             # both lay the experts out otherwise
@@ -495,7 +550,7 @@ SPEC = MonoSpec(
             "enable_hisparse": frozenset({False}),
         },
         env={
-            # AITER's shuffled MXFP4 experts and FP8 projections, read in place
+            # AITER's shuffled experts, read in place
             "SGLANG_USE_AITER": True,
             # benchmark routing overrides: the launches route with the model's router
             "SGLANG_SIMULATE_UNIFORM_EXPERTS": False,

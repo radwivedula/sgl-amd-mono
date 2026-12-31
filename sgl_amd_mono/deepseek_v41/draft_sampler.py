@@ -16,10 +16,15 @@ ENV = "SGLANG_AMD_MONO_DSV41_MARKOV"
 
 # by file under sglang/ (test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": ("draft_sampler", "graph_variants"),
-    "srt/kernel_plugins/nvidia/binding.py": (
+    "kernels/plugin_kernels/megakernel/spec.py|kernels/plugin_kernels/nvidia/spec.py": (
+        "draft_sampler",
+        "graph_variants",
+    ),
+    "srt/kernel_plugins/megakernel/lifecycle.py|srt/kernel_plugins/nvidia/binding.py": (
         "built_megakernel",
         '"_megakernel"',
+    ),
+    "srt/kernel_plugins/megakernel/binding.py|srt/kernel_plugins/nvidia/binding.py": (
         # _InstalledMegakernel's fields, which _Entries stands in for
         "tensor_entry",
         "binding",
