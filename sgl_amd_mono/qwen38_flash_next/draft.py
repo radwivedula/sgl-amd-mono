@@ -60,8 +60,8 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.qwen38_flash_next import HF_CONFIG
 from sgl_amd_mono.qwen38_flash_next import spec as target
+from sgl_amd_mono.qwen38_flash_next.config import HF_CONFIG
 
 logger = logging.getLogger(__name__)
 
@@ -120,8 +120,9 @@ SGLANG_READS = {
     ),
     "srt/configs/qwen4_exp.py": ("text_config", "index_share_for_mtp_iteration"),
     # the draft worker reads the flag from the draft's config, text_config first,
-    # when it sets up the draft's attention backends, after the draft's build
-    "srt/speculative/eagle_worker_v2.py": (
+    # when it sets up the draft's attention backends, after the draft's build. The
+    # read is in eagle_worker_v2.py, and in eagle_worker_common.py since SGLang #62448
+    "srt/speculative/eagle_worker*.py": (
         '"index_share_for_mtp_iteration"',
         "_configure_qsa_mtp_index_share",
     ),

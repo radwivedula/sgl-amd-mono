@@ -112,6 +112,14 @@ def test_blockers_name_what_the_launches_do_not_stand_in_for():
     asked = _calls(decode_quants=lambda n: heads.append(n) or False)
     assert one(lambda L: None, asked) == [no_output] and heads == [16]
     assert one(lambda L: None, _calls(decode_quants=lambda n: True)) == []
+    # ... and reads wo_a's weight in place, in its rows' order: SGLang's own wo_a
+    # GEMM for gfx950 shuffles it in place at load and marks the attention
+    shuffled = (
+        "wo_a's weight is shuffled in place (SGLANG_HIP_DSV4_O_PROJ_GEMM): the "
+        "post launch reads it by rows"
+    )
+    assert one(lambda L: setattr(L.self_attn, "wo_a_preshuffled", True)) == [shuffled]
+    assert one(lambda L: setattr(L.self_attn, "wo_a_preshuffled", False)) == []
     # the front hands wq_b its q LoRA with float32 scales
     assert one(
         lambda L: setattr(L.self_attn, "_q_lora_quant_e8m0", lambda with_indexer: True)
@@ -442,7 +450,6 @@ def test_sglang_calls_resolve_against_sglang():
     from importlib.util import find_spec
     from pathlib import Path
 
-    from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsv4 import unified_kv_gate
     from sglang.srt.layers.cp.utils import is_cp_active
     from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
@@ -481,7 +488,6 @@ def test_sglang_calls_resolve_against_sglang():
         is_hip,
     ):
         assert callable(f)
-    assert isinstance(envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get(), bool)
     # whether the decode hands wo_a its MXFP8 input: a bool on any build (False
     # without AITER)
     from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.runtime import (

@@ -32,7 +32,6 @@ launches' widths; the one a server does not run hands its steps to SGLang's forw
 from __future__ import annotations
 
 import importlib.util
-import os
 
 import msgspec
 import torch
@@ -56,14 +55,10 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
-from sgl_amd_mono.glm53_flash import (
-    checkpoint_reasons,
-    state_dtypes,
-    state_reasons,
-    wide,
-    wide_spec,
-)
+from sgl_amd_mono.glm53_flash import wide, wide_spec
+from sgl_amd_mono.glm53_flash.config import checkpoint_reasons
 
 # kernel widths; a step of fewer rows runs at the next width, the rest pad rows
 # (12: two MTP5 or three MTP3 requests)
@@ -82,6 +77,25 @@ PAGE_SIZE = 256
 
 def _width(rows: int) -> int:
     return next(w for w in WIDTHS if w >= rows)
+
+
+def state_dtypes():
+    """The KDA state pool's dtypes (``mamba2_state_dtype(None)``)."""
+    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+
+    return mamba2_state_dtype(None)
+
+
+def state_reasons(dtypes) -> list[str]:
+    """Whether SGLang's KDA state dtypes are supported (temporal f32/bf16, conv bf16)."""
+    if dtypes.temporal in (torch.float32, torch.bfloat16) and (
+        dtypes.conv == torch.bfloat16
+    ):
+        return []
+    return [
+        f"needs the KDA state in f32 or bf16 and its conv state in bf16, got "
+        f"{dtypes.temporal} and {dtypes.conv}"
+    ]
 
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
@@ -116,6 +130,7 @@ SGLANG_READS = {
         "SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK",
         "SGLANG_ENABLE_PP_SPEC",
     ),
+    "srt/configs/mamba_utils.py": ("mamba2_state_dtype",),
     "srt/configs/model_config.py": ("context_len",),
     "srt/distributed/parallel_state.py": ("cpu_group",),
     "srt/layers/attention/dsa/utils.py": ("aiter_can_use_preshuffle_paged_mqa",),
@@ -501,9 +516,7 @@ class _Built:
         # a step's rows a request: the verify step's draft tokens with MTP, else 1
         self.verify, self.max_position = verify, max_position
         # the launch checks run SGLang's decode layer: decode steps only
-        self.check_layers = (
-            os.environ.get("SGLANG_AMD_MONO_CHECK") == "1" and verify == 1
-        )
+        self.check_layers = check_enabled() and verify == 1
         # layer 0's input besides its tokens: every stream a copy of the embedding row
         # (x = the row, post 1, comb 0, residual 0)
         n = max(WIDTHS)

@@ -33,10 +33,8 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import os
 import time
 from contextlib import contextmanager
-from pathlib import Path
 
 import torch
 
@@ -59,8 +57,9 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         Requirements,
     )
 
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.precompile import compile_only
-from sgl_amd_mono.qwen38_a95b_mxfp4 import HF_CONFIG
+from sgl_amd_mono.qwen38_a95b_mxfp4.config import HF_CONFIG
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layout as L
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import layout as ML
 
@@ -413,7 +412,7 @@ class _Built:
         self.widths = {w for w, *_ in k2_keys}
         self.k1_scratch, self.k2_scratch = k1_scratch, k2_scratch
         self.epoch, self.peer = epoch, peer
-        self.check_layers = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
+        self.check_layers = check_enabled()
 
     def forward(
         self,
@@ -613,16 +612,6 @@ class _Built:
         return out, res_out
 
 
-def _writable_flydsl_cache() -> None:
-    """Point FlyDSL at a writable cache (aiter sets a read-only one)."""
-    cur = os.environ.get("FLYDSL_RUNTIME_CACHE_DIR")
-    if cur and os.access(cur, os.W_OK):
-        return
-    path = Path.home() / ".flydsl" / "cache"
-    path.mkdir(parents=True, exist_ok=True)
-    os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = str(path)
-
-
 def _scratch(keys: dict, size, device) -> dict:
     """One zeroed scratch a width, as large as its largest variant's."""
     out = {}
@@ -636,12 +625,13 @@ def _build(model, hf_config, ctx) -> _Built:
     from sglang.srt.runtime_context import get_parallel, get_spec
 
     from sgl_amd_mono.common import guard
+    from sgl_amd_mono.common.cache import ensure_writable_flydsl_cache
     from sgl_amd_mono.common.peer import PeerBuffer
     from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import gdn
     from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950 import layer as k2
     from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono import blocks
 
-    _writable_flydsl_cache()
+    ensure_writable_flydsl_cache()
     p = get_parallel()
     tp, rank = p.tp_size, p.tp_rank
     layers = _layers(model)

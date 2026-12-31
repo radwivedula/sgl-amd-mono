@@ -132,7 +132,6 @@ SGLANG_READS = {
         "is_unified_kv_fp8",
         "is_unified_kv_triton",
     ),
-    "srt/environ.py": ("envs", "SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY"),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/layers/cp/utils.py": ("is_cp_active",),
     "srt/utils/device.py": ("is_gfx95_supported", "is_hip"),
@@ -265,7 +264,7 @@ MOE_TENSORS = {
 GATE_ROUTED = {"mlp.gate.e_score_correction_bias": ((C.N_EXPERTS,), _BF16, {})}
 HASH_ROUTED = {"mlp.topk.tid2eid": ((None, C.TOP_K), torch.int32, {})}
 LAYOUT_SAID = 3  # the tensors ``layout_blockers`` names of a layer that differs
-# A DSpark draft stage as the draft's launches read it (``gfx950/t1/draft_stage.py``):
+# A DSpark draft stage as the draft's launches read it (``gfx950/span/draft_stage.py``):
 # SGLang's platform layer with a ``DSparkAttention`` -- the rows' sliding window alone
 # (no compressor, no indexer), wq_a and wkv apart, a bf16 wo_a, the heads' sinks --
 # and the MoE of a layer routed by its gate. As a layer's where both have the tensor.
@@ -325,7 +324,6 @@ class Calls(msgspec.Struct):
 
 
 def sglang_calls() -> Calls:
-    from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
         is_unified_kv_fp8,
         is_unified_kv_triton,
@@ -366,11 +364,7 @@ def sglang_calls() -> Calls:
     return Calls(
         attn_backend=get_attn_backend,
         is_cp_active=is_cp_active,
-        unified_fp8=bool(
-            is_unified_kv_triton()
-            and is_unified_kv_fp8()
-            and envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get()
-        ),
+        unified_fp8=bool(is_unified_kv_triton() and is_unified_kv_fp8()),
         gfx95=bool(is_hip() and is_gfx95_supported()),
         skips_reduce=should_skip_mlp_all_reduce,
         sp_active=lambda: get_forward().sp_active,
@@ -453,6 +447,17 @@ def blockers(layer, calls: Calls, tokens: int = TOKENS) -> list[str]:
                 or calls.decode_quants(getattr(attn, "n_local_heads", 0))
             ),
             "the sparse attention does not hand wo_a its MXFP8 output",
+        ),
+        # ... and reads wo_a's weight in place, in its rows' order. SGLang's own
+        # wo_a GEMM for gfx950 (SGLANG_HIP_DSV4_O_PROJ_GEMM) shuffles that weight in
+        # place at load, ahead of the spec's model check, and marks the attention:
+        # no shape, dtype or mark of the tensor shows it. The attribute is there
+        # from SGLang #60069 on, so SGLANG_READS does not list it: the pin of
+        # MQALayer._project_wo_a, which reads it, notices a rename
+        (
+            not getattr(attn, "wo_a_preshuffled", False),
+            "wo_a's weight is shuffled in place (SGLANG_HIP_DSV4_O_PROJ_GEMM): the "
+            "post launch reads it by rows",
         ),
     ]
     # the front hands wq_b (and the indexer's) q LoRA with float32 scales a block

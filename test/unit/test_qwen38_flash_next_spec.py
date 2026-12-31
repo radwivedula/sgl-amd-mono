@@ -26,14 +26,14 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 import sgl_amd_mono
 from sgl_amd_mono.common.plan import key_tuple
 from sgl_amd_mono.qwen4_exp import spec as family
-from sgl_amd_mono.qwen38_flash_next import (
+from sgl_amd_mono.qwen38_flash_next import draft as mtp
+from sgl_amd_mono.qwen38_flash_next import spec as q38
+from sgl_amd_mono.qwen38_flash_next.config import (
     HF_CONFIG,
     INDEXER_CONFIG,
     LAYER_PATTERN,
     MAX_CTX,
 )
-from sgl_amd_mono.qwen38_flash_next import draft as mtp
-from sgl_amd_mono.qwen38_flash_next import spec as q38
 from sgl_amd_mono.qwen38_flash_next.gfx950 import layout as LY
 from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
 from sgl_amd_mono.qwen38_flash_next.gfx950.config import ConvStrides, MonoBuild
@@ -438,13 +438,20 @@ def test_build_installs_the_wrapper(monkeypatch, caplog, block_fp8):
 
 
 def test_the_draft_worker_reads_index_sharing_off_after_the_build():
-    from sglang.srt.speculative.eagle_worker_v2 import _qsa_index_share_requested
+    try:
+        from sglang.srt.speculative.eagle_worker_common import (
+            qsa_index_share_requested,
+        )
+    except ImportError:  # SGLang before sgl-project/sglang#62448
+        from sglang.srt.speculative.eagle_worker_v2 import (
+            _qsa_index_share_requested as qsa_index_share_requested,
+        )
 
     hf_config = _replace(VL, text_config=_replace(TEXT))
     hf_config.text_config.index_share_for_mtp_iteration = True
-    assert _qsa_index_share_requested(hf_config)
+    assert qsa_index_share_requested(hf_config)
     mtp._turn_off_mtp_index_share(hf_config)
-    assert not _qsa_index_share_requested(hf_config)
+    assert not qsa_index_share_requested(hf_config)
 
 
 def test_the_recipe_is_accepted():
