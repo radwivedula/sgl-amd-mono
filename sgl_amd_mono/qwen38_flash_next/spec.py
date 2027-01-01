@@ -91,7 +91,7 @@ def _served_tokens() -> int | None:
             cfg = get_spec()
         except ValueError:  # not published yet
             return None
-    if cfg.speculative_algorithm is None:
+    if cfg.speculative_algorithm is None or cfg.speculative_num_draft_tokens is None:
         return None
     return int(cfg.speculative_num_draft_tokens)
 
