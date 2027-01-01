@@ -63,11 +63,13 @@ weight serves the whole batch.
 **Attention-side HC mixer** (`stage_mix`, bf16 MFMA): RMS norm of the 4 branches, the low-rank (320) down projection
 with SiLU, the up projection and sigmoid gates, the gated mean of the branches -> block input `x[t]` (2560), plus the
 combine-gate partials. The down GEMV is split over 10 K slices of 1024; with 4, 8 or 16 rows (`MIX_BRANCH`, also in
-the MTP draft) over 4 slices, one per branch, so a down CTA reduces its own rows' rstd and applies it to the GEMV
-output instead of waiting for the residual stream's sum-of-squares partials (no stage publishes them at these widths).
-That rounds the normalized input as `bf16(h * (1 + w))` before the GEMV, so these widths are not bitwise the 10-slice
-split. Their down tasks are shifted to end where the previous 160-CTA stage starts (MoE combine, out_proj), so the up
-tasks run on its CTAs: mix-a, mix-m and the final mixer.
+the MTP draft), and in the target verify with 2 tokens a request also at 2 and 6 rows (`layout.mix_branch`; on the
+thread geometry of 4 and 8 rows, the pad rows' threads storing no Hn and their sum-of-squares partials landing in
+slots no row reads), over 4 slices, one per branch, so a down CTA reduces its own rows' rstd and applies it to the
+GEMV output instead of waiting for the residual stream's sum-of-squares partials (no stage publishes them at these
+widths). That rounds the normalized input as `bf16(h * (1 + w))` before the GEMV, so these widths are not bitwise the
+10-slice split. Their down tasks are shifted to end where the previous 160-CTA stage starts (MoE combine, out_proj),
+so the up tasks run on its CTAs: mix-a, mix-m and the final mixer.
 
 **GDN layer** (linear attention):
 
@@ -276,19 +278,24 @@ a warmup builds are the ones its graph capture finds.
 - **Unit tests** (CPU): `test/unit/test_qwen38_flash_next_spec.py` covers registration, the config, model and weight-view refusals, the
   13-launch plan, the scratch regions, the weight views, the RoPE positions a routed verify passes and the draft
   routing wrapper. `test/unit/test_qwen38_flash_next_layout.py` checks that the packing's un-shuffles invert AITER's
-  shuffles and that the layout constants match SGLang's AITER MoE weight sizes.
+  shuffles, that the layout constants match SGLang's AITER MoE weight sizes, and which widths run the
+  branch-aligned mixer split (`mix_branch`).
 - **Kernel test** (`test/kernels/test_qwen38_flash_next_launches.py`, one gfx950 GPU, no checkpoint: 12 layers and an
   MTP head of random weights in SGLang's post-load layouts): every launch kind (prelude, PLE, middle, final mixer, MTP
   draft extend and decode) at 1–8 requests for MXFP4 (1, 2, 4 and 8 in quick CI; 1 and 2 also deep in a long context,
   where the hoisted index chain's scores spill past its CTAs) and 1–2 for FP8, with a padded verify case per format
-  and MRoPE verify positions, each on an 8-slot and on SGLang's 4-slot index-key ring. Each step leaves
-  the error words zero, writes only its own pool rows, also from a CUDA graph, which replays an unpadded step bitwise
-  and a padded one's layer 0-3 states but KV slot 0 (see Limitations); the prelude's n-gram embedding and context are
-  bitwise a torch reference's. Every MoE block is checked against an f32 router and a reference MoE (torch for
-  MXFP4, SGLang's block-FP8 GEMM for FP8); every compressed index key a step writes matches a torch reference (RoPE at
-  its group's first position), and every RoPE row it writes holds its token's position. FP8 also checks the BF16 input
-  projections, MoE gate/up activations, and that draft index sharing writes SGLang's logical indices and replays the
-  extend–decode pair. The GDN and QSA layers are covered by check mode.
+  and MRoPE verify positions; at 2 draft tokens 1, 3 and 8 MXFP4 requests and 1–2 FP8 ones, where at 1 and 3 requests
+  (2 and 6 rows, on the branch split's 4 and 8 row thread geometry) two mixers (layer 0's MoE-side one and launch 2's
+  first attention-side one) match a torch reference of SGLang's mix of their own input within max(1.5 x the error of
+  the same check at 2 and 4 requests, 0.5%) and 2%, and publish their per-branch rstd; each on an 8-slot and on
+  SGLang's 4-slot index-key ring. Each step leaves the error words zero, writes only its own pool rows, also from a
+  CUDA graph, which replays an unpadded step bitwise and a padded one's layer 0-3 states but KV slot 0 (see
+  Limitations); the prelude's n-gram embedding and context are bitwise a torch reference's. Every MoE block is checked
+  against an f32 router and a reference MoE (torch for MXFP4, SGLang's block-FP8 GEMM for FP8); every compressed index
+  key a step writes matches a torch reference (RoPE at its group's first position), and every RoPE row it writes holds
+  its token's position. FP8 also checks the BF16 input projections, MoE gate/up activations, and that draft index
+  sharing writes SGLang's logical indices and replays the extend–decode pair. The GDN and QSA layers are covered by
+  check mode.
   `test/kernels/test_qwen38_flash_next_draft_head.py` checks the draft head's GEMV against a torch reference,
   its copy of the shared lm_head, and the bf16 fallback.
 - **Check mode** (`SGLANG_AMD_MONO_CHECK=1`): at build, the weights the launches read of layers 0, 1 and 3 (and

@@ -7,18 +7,21 @@ ring (``RINGS``). Verify steps (prelude, PLE, middle, final-mixer
 launches, MRoPE positions) and both draft modes cover 1–8 MXFP4
 requests (1, 2, 4 and 8 in quick CI; 1 and 2 also deep in long contexts) and 1–2
 FP8 requests of 4 rows a request (``TOKENS``), with a padded verify case per format;
-at 2 rows a request (1 step / 2 draft tokens) the smallest and largest batch and the
-padded verify case of each format. Every step leaves the
+at 2 rows a request (1 step / 2 draft tokens) the smallest and largest batch, 3 MXFP4
+requests (6 rows) and the padded verify case of each format. Every step leaves the
 error words zero and its outputs
 finite, writes only its own pool rows (a pad request: KV slot 0, request slot 0's
 ring, its scratch rows), also from a CUDA graph, which replays an unpadded step
 bitwise and a padded one's layers 0-3 states but KV slot 0 (see the README's
-Limitations). The prelude's n-gram embedding and context are bitwise a torch
-reference's. Every MoE block's router logits match an f32 router, its output a
-torch (MXFP4) or SGLang block-FP8 reference; every compressed index key a step
-writes matches a torch reference (RoPE at its group's first position), every RoPE row
-it writes its token's position. FP8 also checks BF16 input
-projections and gate/up activations. The GDN and QSA layers are checked against SGLang's
+Limitations). At 2 and 6 rows (1 and 3 requests of 2 rows) two of the verify's
+mixers (mailbox and global source) publish the branch split's per-branch rstd and
+match a torch reference of SGLang's mix within the rounding of a 4 / 8 row step.
+The prelude's n-gram embedding and context are bitwise a torch reference's. Every
+MoE block's router logits match an f32 router, its output a torch (MXFP4) or SGLang
+block-FP8 reference; every compressed index key a step writes matches a torch
+reference (RoPE at its group's first position), every RoPE row it writes its
+token's position. FP8 also checks BF16 input projections and gate/up activations.
+The GDN and QSA layers are checked against SGLang's
 forward by check mode (``test/e2e``)."""
 
 import contextlib
@@ -49,6 +52,7 @@ from sgl_amd_mono.qwen38_flash_next.gfx950.config import (  # noqa: E402
     FP8_BLOCK,
     GDN_CONV_DIM,
     GDN_HV,
+    HC,
     HC_DIM,
     HIDDEN,
     MOE_INTER,
@@ -74,9 +78,15 @@ BASES = [
 ]
 
 
+# at 2 rows a request, 1 and 3 requests (2 and 6 rows) run the branch-aligned mixer K
+# split on the thread geometry of 2 and 4 requests (4 and 8 rows): test_verify_step
+# checks two mixers of both against a reference (_check_mixer_pad_rows)
+PAD_GEOMETRY = ((1, 2), (3, 4))
+
+
 def _requests(max_reqs, L=4):
-    if L != 4:  # 1 step / 2 draft tokens: the smallest and largest batch
-        return sorted({1, max_reqs})
+    if L != 4:  # 1 step / 2 draft tokens: the smallest and largest batch, and 6 rows
+        return sorted({1, max_reqs} | ({3} if max_reqs > 3 else set()))
     if os.environ.get("MONO_CI_QUICK_KERNELS"):
         return (1, 2, 4, max_reqs) if max_reqs == MAX_R else (1, max_reqs)
     return range(1, max_reqs + 1)
@@ -422,9 +432,13 @@ def target(request, ring):
     runner.set_deadline(30.0)
     t = SimpleNamespace(L=L, ngram=ngram, runner=runner, pools=Pools(KINDS, L, ring))
     t.pools.install()
-    steps = [step_batch(R, L) for R in _requests(max_reqs, L)]
+    reqs = set(_requests(max_reqs, L))
+    if L == 2 and not block_fp8:  # _check_mixer_pad_rows
+        reqs |= {r for pair in PAD_GEOMETRY for r in pair}
+    steps = [step_batch(R, L) for R in sorted(reqs)]
     precompile(k for b in steps for k in runner.prepare_step(b, b.mrope_positions)[1])
     t.snap = t.pools.snapshot()
+    t.small = small  # _check_mixer_pad_rows
     t.blocks = {i: (_router(small[i]), layers[i]) for i in layers}
     t.iknorm = {i: layers[i]["iknorm"] for i in t.pools.kv}
     return t
@@ -713,6 +727,95 @@ def _check_moe(runner, key, tag: int, blocks: list) -> None:
             )
 
 
+def _reference_mix(h, lw: dict, prefix: str):
+    """SGLang's GatedResidual mix (``hyperconnection.py``) of bf16 residual streams h
+    [S, HC_DIM] in f32: per (row, branch) Gemma RMS norm, Hn = bf16(norm(h) (1 + w)),
+    x = mean_b sigmoid(W_up silu(W_down Hn / HC))_b Hn_b -> (x [S, HIDDEN], rstd [S, HC])."""
+    hb = h.float().unflatten(-1, (HC, HIDDEN))
+    rstd = torch.rsqrt(hb.square().mean(-1) + EPS)
+    w = lw[f"{prefix}.hc_norm.weight"].float()
+    hn = ((hb * rstd[..., None]).flatten(-2) * (1 + w)).bfloat16().float()
+    down = lw[f"{prefix}.input_mix_weight_down.weight"].float()
+    up = lw[f"{prefix}.input_mix_weight_up.weight"].float()
+    g = torch.sigmoid(F.silu(hn @ down.T / HC) @ up.T).unflatten(-1, (HC, HIDDEN))
+    return (g * hn.unflatten(-1, (HC, HIDDEN))).mean(-2), rstd
+
+
+def _check_mixer_pad_rows(t, requests: int, geometry: int) -> None:
+    """At 2 rows a request, 1 and 3 requests run the mixers' branch-aligned K split on
+    the thread geometry of 2 and 4 requests with the pad rows' threads masked. Checked
+    on two mixers of a step of 1 / 3 requests and of 2 / 4 requests on the same
+    tokens: layer 0's MoE-side mixer (mailbox source h1) and launch 2's first
+    attention-side mixer (global source: launch 1's output streams, where the pad
+    waves re-read row T - 1). The branch split publishes rstd of each (row, branch)
+    in injp slice ``MIX_RSTD_SLICE``; the 10-slice split puts a combine-gate partial
+    there. Each of those words carries this launch's tag and equals rstd of a torch
+    reference of the mixer's own input (rel 1e-3). Each row's output (``mixx``) is
+    within max(1.5 x the 2 / 4 request step's worst row, 0.5 %) and 2 % (row norm)
+    of SGLang's mix of the same input; the 2 / 4 request step bounds the rounding of
+    the branch split (bf16(h (1 + w)) before the GEMV, rstd after it)."""
+    big = step_batch(geometry, t.L, seed=40)
+    small = step_batch(requests, t.L, seed=40)
+    small.input_ids.copy_(big.input_ids[: requests * t.L])
+    plans, got = t.runner.plans, {}
+
+    def grab(n_req):
+        def check(key, tag):
+            i = (tag - 1) % LY.LAUNCH_SLOTS
+            if i not in (0, 2):
+                return
+            n = key.nreq * key.ntok
+            if i == 0:  # the prelude launch: layer 0's MoE-side mixer, input h1
+                hc, prefix = "m", "mlp_hyper_connection"
+                h = _mailbox(t.runner, key, 0, "h1", n * HC_DIM // 2, tag)[0]
+                h = h.view(torch.bfloat16).view(n, HC_DIM)
+            else:  # launch 2's first attention-side mixer, input h_bufs[1]
+                hc, prefix = "a", "attn_hyper_connection"
+                h = t.runner.h_bufs[1][:n]
+            x = _mailbox(t.runner, key, 0, f"{hc}.mixx", n * HIDDEN // 2, tag)[0]
+            words, ok = _mailbox(
+                t.runner, key, 0, f"{hc}.injp", LY.MIX_KSPLIT * n * HC, tag, False
+            )
+            rs = slice(LY.MIX_RSTD_SLICE * n * HC, (LY.MIX_RSTD_SLICE + 1) * n * HC)
+            got[n_req, i] = SimpleNamespace(
+                layer=plans[i][1][0],
+                prefix=prefix,
+                h=h.clone(),
+                x=x.view(torch.bfloat16).view(n, HIDDEN).float(),
+                rstd=words[rs].view(torch.float32).view(n, HC).clone(),
+                tagged=ok[rs].clone(),
+            )
+
+        return check
+
+    for b in (big, small):
+        t.pools.install()
+        t.pools.restore(t.snap)
+        with _after_each_launch(t.runner, grab(b.batch_size)):
+            t.runner.launch(b, b.mrope_positions)
+        assert not any(err := _error_words(t.runner)), err
+    t.pools.restore(t.snap)
+    for i in (0, 2):
+        worst = {}
+        for n_req in (geometry, requests):
+            m = got[n_req, i]
+            what = f"{n_req * t.L} rows, launch {i}'s layer {m.layer} {m.prefix}"
+            assert m.x.isfinite().all(), f"{what}: non-finite mixer output"
+            ref, rstd = _reference_mix(m.h, t.small[m.layer], m.prefix)
+            assert m.tagged.all(), f"{what}: rstd slice not written by this launch"
+            rel = ((m.rstd - rstd).abs() / rstd).max()
+            assert rel < 1e-3, (
+                f"{what}: rstd slice {m.rstd.tolist()} != {rstd.tolist()}"
+            )
+            err = (m.x - ref).norm(dim=1) / ref.norm(dim=1)
+            worst[n_req] = err.max().item()
+        bound = min(max(1.5 * worst[geometry], 0.005), 0.02)
+        assert worst[requests] <= bound, (
+            f"{what}: mixer output relative error {worst[requests]} > {bound} "
+            f"({geometry * t.L} rows: {worst[geometry]})"
+        )
+
+
 @pytest.mark.parametrize(
     "target,requests,pads,first",
     _cases(verify=True),
@@ -731,6 +834,14 @@ def test_verify_step(target, requests, pads, first):
 
     run = lambda: target.runner.launch(b, b.mrope_positions)  # noqa: E731
     _run_step(target, b, run, check, pads)
+    geometry = dict(PAD_GEOMETRY).get(requests)
+    if (
+        target.L == 2
+        and not target.runner.block_fp8
+        and geometry
+        and not (pads or first)
+    ):
+        _check_mixer_pad_rows(target, requests, geometry)
 
 
 @pytest.mark.parametrize("extend", [True, False], ids=["extend", "decode"])
