@@ -7,8 +7,8 @@ ring (``RINGS``). Verify steps (prelude, PLE, middle, final-mixer
 launches, MRoPE positions) and both draft modes cover 1–8 MXFP4
 requests (1, 2, 4 and 8 in quick CI; 1 and 2 also deep in long contexts) and 1–2
 FP8 requests of 4 rows a request (``TOKENS``), with a padded verify case per format;
-at 2 rows a request (1 step / 2 draft tokens) the smallest and largest batch and the
-padded verify case of each format. Every step leaves the
+at 2 rows a request (1 step / 2 draft tokens) the same batches (the smallest and
+largest in quick CI) and the padded verify case of each format. Every step leaves the
 error words zero and its outputs
 finite, writes only its own pool rows (a pad request: KV slot 0, request slot 0's
 ring, its scratch rows), also from a CUDA graph, which replays an unpadded step
@@ -75,9 +75,9 @@ BASES = [
 
 
 def _requests(max_reqs, L=4):
-    if L != 4:  # 1 step / 2 draft tokens: the smallest and largest batch
-        return sorted({1, max_reqs})
     if os.environ.get("MONO_CI_QUICK_KERNELS"):
+        if L != 4:  # 1 step / 2 draft tokens: the smallest and largest batch
+            return sorted({1, max_reqs})
         return (1, 2, 4, max_reqs) if max_reqs == MAX_R else (1, max_reqs)
     return range(1, max_reqs + 1)
 
